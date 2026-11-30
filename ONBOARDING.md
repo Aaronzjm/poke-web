@@ -56,7 +56,8 @@ npm run dev
 | 敌方 AI 出招倾向 | `src/shared/battle.ts` | `step()` 里的 AI 分支（70% 用普攻） |
 | 捕捉概率 | `src/shared/battle.ts` | `tryCatch()` |
 | 加怪 / 加技能 / 加道具 / 相克表 | `src/shared/data.ts` | 三个 `Record` 常量，加完就自动进游戏 |
-| 存档字段 | `src/shared/save.ts` | 见下面第 6 节，**有硬规矩** |
+| 存档字段 | `src/shared/save.ts` | 见下面第 6 节，**有硬规矩**；清洗逻辑在 `sanitizePlayer()` |
+| 背包 / 图鉴 / 存档面板 | `src/client/ui/`、`WorldScene.openBag/openDex/openSave` | 面板都是独立 Container，`ESC` 走 `closeTopPanel()` 逐层关 |
 | 地图绘制、野生怪刷新点 | `src/client/scenes/WorldScene.ts` | `drawMap()` / `GRASS_PATCHES` / `anchorForSlot()` |
 | 野怪待机与游荡行为 | 同上 | `moveWilds()` |
 | 战斗 HUD、血条、名牌 | 同上 | `createHUD()` / `updateFloatingBars()` / `refreshBattle()` |
@@ -141,23 +142,31 @@ node -e "import('/tmp/data.mjs').then(m=>console.log(Object.keys(m.SPECIES).leng
 
 `src/shared/save.ts` 的 `SaveData` 带 `version: 1`。**给 `PlayerState` 加字段时，必须在 `loadGame()` 里写 `??=` 兜底**，否则老存档读出来是 `undefined`，一访问就崩。
 
-现有兜底清单（加字段照着这个模式往下写）：
-- `player.pokedex` / `badges` / `wins` / `items`
-- 每只怪 `iv` / `ev` / `nature` / `status` / `exp` / `moves`
-- 未知 `moveId` 会回退成 `tackle`，未知物种不会（因为 `SPECIES` 有 fallback）
-- 读档后统一跑 `recalcStats()`，并夹紧 `hp` 到 `[1, maxHp]`
+现在所有兜底集中在 **`sanitizePlayer()`** 一个函数里（2026-11-30 重构），加字段只改这一处，不用再散在 `loadGame()` 里。它负责：
+
+- `player.pokedex` / `badges` / `wins` / `items` 缺了补默认值，`items` 里的未知 id 直接删（否则背包会出空格）
+- 每只怪 `iv` / `ev` / `nature` / `status` / `exp` / `moves` 逐项夹紧：等级 1–100、IV 0–31、EV 0–252、数量非负
+- 未知 `moveId` 回退成 `tackle`，未知 `speciesId` 回退成 `pikachu`（**这条以前没有，会崩**）
+- 出场位越界自动夹回，出场那只倒下了自动换一只活的
+- 血量按「旧 hp / 旧 maxHp 的比例」还原到新 maxHp；`hp = 0` 保留倒下状态，不会白送满血
+
+**血量还原有个已知局限**：如果老存档的 `maxHp` 是用别的公式算出来的（比如改过 `recalcStats`），按比例缩放会失真。正常玩不会遇到，除非你动过种族值/公式。
 
 **改 `version` 号意味着老存档直接作废**，除非你写迁移函数。不到万不得已别动它。
+
+测试：`node` 直接跑 `tests/save.test.ts`（esbuild 打包后执行，40+ 条断言），覆盖往返、脏档、非法输入。
 
 ---
 
 ## 7. 下次开工的优先级（P0，按顺序）
 
-这三件是「影响可玩性」的，做完再谈内容量。详细论证见 `设计文档.md` 第六节。
+这两件是「影响可玩性」的，做完再谈内容量。详细论证见 `设计文档.md` 第六节。
 
-1. **存档导出 / 导入按钮** —— 导出成 JSON 文件下载，导入时选文件。现在换机器就得开 DevTools 手敲 localStorage，这是最丢数据的地方。顺带它也是将来云存档的入口。
-2. **商店** —— `ITEMS` 里每个道具都已经有 `price` 字段了，只缺一个买卖界面和「金币」来源（打赢给钱 / 卖怪）。
-3. **箱子管理界面** —— `player.box` 已经在存数据了，但玩家看不到、也换不进球队伍，抓多了等于黑洞。
+1. **商店** —— `ITEMS` 里每个道具都已经有 `price` 字段了，只缺一个买卖界面和「金币」来源（打赢给钱 / 卖怪）。
+2. **箱子管理界面** —— `player.box` 已经在存数据了，但玩家看不到、也换不进球队伍，抓多了等于黑洞。
+
+> **存档已做完（2026-11-30）**：本地自动存档 + `K` 面板（概况 / 立即存档 / 重新开始）。**导出导入功能用户明确说暂时不做**，别再主动加——真要加时注意 `pickSaveFile()` 的取消判定坑（`change` 与 `focus` 的竞态）。
+
 
 之后才是 P1 内容量（怪种、地图、NPC）、P2 系统深度（特性/携带道具/EV/能力等级/冰冻）、P3 联机（Colyseus 直接复用 `shared/`）。
 

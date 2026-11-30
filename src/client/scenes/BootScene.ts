@@ -16,7 +16,13 @@ export class BootScene extends Phaser.Scene {
   }
 
   create() {
-    if (new URLSearchParams(window.location.search).get('reset') === '1') clearSave();
+    // ?reset=1 只生效一次：清掉参数，否则玩家之后按 F5 会反复清档
+    const url = new URL(window.location.href);
+    if (url.searchParams.get('reset') === '1') {
+      clearSave();
+      url.searchParams.delete('reset');
+      window.history.replaceState(null, '', url.toString());
+    }
     const rng = new RNG(Date.now() >>> 0);
     const saved = loadGame();
     const player: PlayerState = saved ?? {

@@ -1,8 +1,9 @@
 import type { Monster, PlayerState } from './types';
-import { MOVES } from './data';
+import { MOVES, SPECIES, ITEMS } from './data';
 import { recalcStats } from './damage';
 
 const SAVE_KEY = 'poke-web-save-v1';
+export const SAVE_VERSION = 1;
 
 interface SaveData {
   version: number;
@@ -10,9 +11,11 @@ interface SaveData {
   player: PlayerState;
 }
 
+// ==================== 本地存档（localStorage） ====================
+
 export function saveGame(player: PlayerState): boolean {
   try {
-    const data: SaveData = { version: 1, savedAt: Date.now(), player };
+    const data: SaveData = { version: SAVE_VERSION, savedAt: Date.now(), player };
     localStorage.setItem(SAVE_KEY, JSON.stringify(data));
     return true;
   } catch {
@@ -24,43 +27,10 @@ export function loadGame(): PlayerState | null {
   try {
     const raw = localStorage.getItem(SAVE_KEY);
     if (!raw) return null;
-    const data = JSON.parse(raw) as SaveData;
-    if (data.version !== 1 || !data.player?.party?.length) return null;
-    // 恢复后重算属性（防止旧存档数据不完整）
-    for (const m of data.player.party) normalizeMonster(m);
-    for (const m of data.player.box) normalizeMonster(m);
-    data.player.activeIndex = Math.min(data.player.activeIndex, data.player.party.length - 1);
-    // 兼容旧存档：补齐新增字段
-    data.player.pokedex ??= {};
-    for (const m of [...data.player.party, ...data.player.box]) {
-      data.player.pokedex[m.speciesId] ??= { seen: true, caught: true, count: 0 };
-      data.player.pokedex[m.speciesId]!.caught = true;
-      data.player.pokedex[m.speciesId]!.count++;
-    }
-    data.player.badges ??= 0;
-    data.player.wins ??= 0;
-    const defaults: Record<string, number> = {
-      potion: 5, superPotion: 2, antidote: 2, paralyzeHeal: 2,
-      awakening: 1, burnHeal: 1, fullHeal: 1, ether: 2,
-    };
-    data.player.items ??= {};
-    for (const [k, v] of Object.entries(defaults)) data.player.items[k] ??= v;
-    return data.player;
+    return parseSaveText(raw);
   } catch {
     return null;
   }
-}
-
-function normalizeMonster(m: Monster): void {
-  m.iv ??= { hp: 15, atk: 15, def: 15, spAtk: 15, spDef: 15, speed: 15 };
-  m.ev ??= { hp: 0, atk: 0, def: 0, spAtk: 0, spDef: 0, speed: 0 };
-  m.nature ??= 'hardy';
-  m.status ??= 'none';
-  m.exp ??= 0;
-  m.moves ??= [];
-  for (const s of m.moves) if (!MOVES[s.moveId]) s.moveId = 'tackle';
-  recalcStats(m);
-  m.hp = Math.min(m.maxHp, Math.max(1, m.hp));
 }
 
 export function clearSave(): void {
@@ -69,4 +39,173 @@ export function clearSave(): void {
 
 export function hasSave(): boolean {
   try { return localStorage.getItem(SAVE_KEY) !== null; } catch { return false; }
+}
+
+/** 上次存档时间（毫秒时间戳），没有存档时返回 0 */
+export function saveTimestamp(): number {
+  try {
+    const raw = localStorage.getItem(SAVE_KEY);
+    if (!raw) return 0;
+    const obj = JSON.parse(raw) as Partial<SaveData>;
+    return typeof obj.savedAt === 'number' ? obj.savedAt : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** 本机存档的原始字节数，用于界面上显示大小 */
+export function saveByteSize(): number {
+  try {
+    const raw = localStorage.getItem(SAVE_KEY);
+    return raw ? new Blob([raw]).size : 0;
+  } catch {
+    return 0;
+  }
+}
+
+// ==================== 文本 ⇄ 存档 ====================
+
+/**
+ * 把存档文本解析成 PlayerState。
+ * 兼容两种情况：
+ *   1. 完整包 `{ version, savedAt, player }`（本机导出、云存档都是这个）
+ *   2. 裸 player 对象（手抄/旧版本/别人给的片段）
+ * 解析失败或校验不过一律返回 null，绝不抛异常。
+ */
+export function parseSaveText(text: string): PlayerState | null {
+  let obj: unknown;
+  try {
+    obj = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!obj || typeof obj !== 'object') return null;
+
+  const box = obj as Partial<SaveData> & Partial<PlayerState>;
+  const rawPlayer = (box.player ?? (box as Partial<PlayerState>)) as Partial<PlayerState> | undefined;
+  if (!rawPlayer || !Array.isArray(rawPlayer.party) || rawPlayer.party.length === 0) return null;
+
+  try {
+    // 版本号只做提示不做拦截：新档向下兼容，旧档靠 sanitize 兜底
+    sanitizePlayer(rawPlayer as PlayerState);
+  } catch {
+    return null;
+  }
+  return rawPlayer as PlayerState;
+}
+
+/**
+ * 把任意来源（用户导入、旧存档、损坏数据）的 PlayerState 补成可用状态。
+ * 规则：缺字段补默认值、非法值回退、等级/HP 落在合法区间。队伍为空时抛错。
+ */
+export function sanitizePlayer(player: PlayerState): void {
+  player.party = (Array.isArray(player.party) ? player.party : []).filter(isMonsterLike);
+  if (player.party.length === 0) throw new Error('存档里没有可用宝可梦');
+  player.box = (Array.isArray(player.box) ? player.box : []).filter(isMonsterLike);
+
+  for (const m of player.party) normalizeMonster(m);
+  for (const m of player.box) normalizeMonster(m);
+
+  const ai = Number(player.activeIndex);
+  player.activeIndex = Number.isFinite(ai)
+    ? Math.min(Math.max(0, Math.floor(ai)), player.party.length - 1)
+    : 0;
+  // 当前出场的那只如果已经倒下，自动挑一只活的
+  if (player.party[player.activeIndex]!.hp <= 0) {
+    const alive = player.party.findIndex((m) => m.hp > 0);
+    if (alive >= 0) player.activeIndex = alive;
+  }
+
+  player.pokedex ??= {};
+  for (const m of [...player.party, ...player.box]) {
+    const e = player.pokedex[m.speciesId] ?? { seen: true, caught: false, count: 0 };
+    e.seen = true;
+    e.caught = true;
+    e.count = Math.max(1, e.count);
+    player.pokedex[m.speciesId] = e;
+  }
+  for (const id of Object.keys(player.pokedex)) {
+    const e = player.pokedex[id]!;
+    if (typeof e.seen !== 'boolean') e.seen = true;
+    if (typeof e.caught !== 'boolean') e.caught = false;
+    if (!Number.isFinite(e.count)) e.count = e.caught ? 1 : 0;
+  }
+
+  player.badges = clampInt(player.badges, 0, 8, 0);
+  player.wins = clampInt(player.wins, 0, 9_999_999, 0);
+
+  const defaults: Record<string, number> = {
+    poke: 5, potion: 5, superPotion: 2, antidote: 2, paralyzeHeal: 2,
+    awakening: 1, burnHeal: 1, fullHeal: 1, ether: 2,
+  };
+  player.items = (player.items && typeof player.items === 'object' && !Array.isArray(player.items))
+    ? player.items : {};
+  for (const [k, v] of Object.entries(defaults)) {
+    player.items[k] = clampInt(player.items[k], 0, 9999, v);
+  }
+  // 未知道具 id 直接丢掉，避免背包面板里出现空白格
+  for (const id of Object.keys(player.items)) {
+    if (!ITEMS[id]) delete player.items[id];
+  }
+}
+
+function normalizeMonster(m: Monster): void {
+  // 未知物种兜底（删过怪、跨版本存档都可能出现）
+  if (!SPECIES[m.speciesId]) m.speciesId = 'pikachu';
+  if (!m.uid || typeof m.uid !== 'string') m.uid = `fix-${Math.random().toString(36).slice(2, 10)}`;
+
+  m.level = clampInt(m.level, 1, 100, 5);
+  const zero = { hp: 0, atk: 0, def: 0, spAtk: 0, spDef: 0, speed: 0 };
+  const iv15 = { hp: 15, atk: 15, def: 15, spAtk: 15, spDef: 15, speed: 15 };
+
+  m.iv = fillStats(m.iv, iv15, 0, 31);
+  m.ev = fillStats(m.ev, zero, 0, 252);
+  if (typeof m.nature !== 'string' || !m.nature) m.nature = 'hardy';
+  if (typeof m.status !== 'string') m.status = 'none';
+  if (!Number.isFinite(m.statusTurns)) m.statusTurns = 0;
+  m.exp = clampInt(m.exp, 0, 9_999_999, 0);
+  if (typeof m.ability !== 'string') m.ability = 'none';
+  if (m.heldItem !== null && typeof m.heldItem !== 'string') m.heldItem = null;
+
+  m.moves = Array.isArray(m.moves) ? m.moves.filter((s) => s && typeof s.moveId === 'string') : [];
+  for (const s of m.moves) {
+    if (!MOVES[s.moveId]) s.moveId = 'tackle';
+    s.pp = clampInt(s.pp, 0, MOVES[s.moveId]!.pp, MOVES[s.moveId]!.pp);
+  }
+  if (m.moves.length === 0) m.moves = [{ moveId: 'tackle', pp: MOVES.tackle!.pp }];
+
+  // 先记下旧的 hp/maxHp，重算后按比例还原血量（recalcStats 内部会用旧 maxHp 做差值，结果不可信）
+  const hpBefore = Number(m.hp);
+  const maxBefore = Number(m.maxHp);
+  recalcStats(m);
+  if (!Number.isFinite(hpBefore)) m.hp = m.maxHp;
+  else if (hpBefore <= 0) m.hp = 0;                                  // 保留倒下状态
+  else if (!Number.isFinite(maxBefore) || maxBefore <= 0) m.hp = m.maxHp;
+  else if (hpBefore >= maxBefore) m.hp = m.maxHp;                    // 满血
+  else m.hp = Math.max(1, Math.round((m.maxHp * hpBefore) / maxBefore));
+}
+
+function fillStats(
+  src: Monster['iv'] | undefined,
+  fallback: Monster['iv'],
+  min: number,
+  max: number,
+): Monster['iv'] {
+  const keys: (keyof Monster['iv'])[] = ['hp', 'atk', 'def', 'spAtk', 'spDef', 'speed'];
+  const out = { ...fallback };
+  for (const k of keys) {
+    const v = src?.[k];
+    out[k] = clampInt(v, min, max, fallback[k]);
+  }
+  return out;
+}
+
+function clampInt(v: unknown, min: number, max: number, fallback: number): number {
+  const n = typeof v === 'number' ? v : Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function isMonsterLike(m: unknown): m is Monster {
+  return !!m && typeof m === 'object' && typeof (m as Monster).speciesId === 'string';
 }

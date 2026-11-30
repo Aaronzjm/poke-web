@@ -4,6 +4,7 @@ import { createMonster, healParty, expToNext } from '../../shared/damage';
 import { RNG } from '../../shared/rng';
 import { createBattle, step, applyInput, TICK_MS } from '../../shared/battle';
 import { saveGame, clearSave } from '../../shared/save';
+import { SavePanel } from '../ui/SavePanel';
 import type { BattleState, Monster, PlayerState, ItemDef } from '../../shared/types';
 
 interface WildEntity {
@@ -79,6 +80,9 @@ export class WorldScene extends Phaser.Scene {
   private ballInFlight = false;
   private bagPanel: Phaser.GameObjects.Container | null = null;
   private dexPanel: Phaser.GameObjects.Container | null = null;
+  private savePanel: SavePanel | null = null;
+  private autoSaveTimer?: Phaser.Time.TimerEvent;
+  private suppressSave = false;
 
   constructor() { super('World'); }
 
@@ -102,7 +106,7 @@ export class WorldScene extends Phaser.Scene {
 
     this.cursors = this.input.keyboard!.createCursorKeys();
     this.wasd = this.input.keyboard!.addKeys('W,A,S,D') as Record<string, Phaser.Input.Keyboard.Key>;
-    this.keys = this.input.keyboard!.addKeys('ONE,TWO,THREE,FOUR,FIVE,SIX,SEVEN,EIGHT,B,G,R,SPACE,P,I,D,ESC') as Record<string, Phaser.Input.Keyboard.Key>;
+    this.keys = this.input.keyboard!.addKeys('ONE,TWO,THREE,FOUR,FIVE,SIX,SEVEN,EIGHT,B,G,R,SPACE,P,I,D,K,ESC') as Record<string, Phaser.Input.Keyboard.Key>;
 
     this.createFloatingBars();
     this.createActionBar();
@@ -117,7 +121,9 @@ export class WorldScene extends Phaser.Scene {
     if (params.get('demo') === '1' && this.wilds.length > 0) {
       this.time.delayedCall(400, () => this.startBattle(this.wilds[0]!));
     }
-    this.time.addEvent({ delay: 15000, loop: true, callback: () => { if (!this.battling) this.autoSave(); } });
+    this.autoSaveTimer = this.time.addEvent({
+      delay: 15000, loop: true, callback: () => { if (!this.battling) this.autoSave(); },
+    });
   }
 
   // ============ 地图 ============
@@ -296,7 +302,7 @@ export class WorldScene extends Phaser.Scene {
       backgroundColor: '#00000099', padding: { x: 7, y: 4 },
     }).setDepth(110);
     this.hintText = this.add.text(MAP_W / 2, 424,
-      'WASD 移动 · 空格/点击 开战 · 1-4 技能 · 5-8 换怪 · B 球 · G 防 · R 逃 · I 背包 · D 图鉴 · P 存档',
+      'WASD 移动 · 空格/点击 开战 · 1-4 技能 · 5-8 换怪 · B 球 · G 防 · R 逃 · I 背包 · D 图鉴 · K 存档',
       { fontFamily: 'monospace', fontSize: '12px', color: '#cccccc', backgroundColor: '#00000077', padding: { x: 6, y: 3 } })
       .setOrigin(0.5).setDepth(110);
     this.logText = this.add.text(12, 38, '', {
@@ -318,8 +324,10 @@ export class WorldScene extends Phaser.Scene {
       bg.on('pointerdown', cb);
       return [bg, t];
     };
-    btn(MAP_W - 90, '背包 I', () => this.openBag());
-    btn(MAP_W - 18, '图鉴 D', () => this.openDex());
+    // 三个按钮从右往左排，最右留 12px 边距（按 68 宽算中心点）
+    btn(MAP_W - 178, '背包 I', () => this.openBag());
+    btn(MAP_W - 104, '图鉴 D', () => this.openDex());
+    btn(MAP_W - 30, '存档 K', () => this.openSave());
   }
 
   // ============ 背包面板 ============
@@ -476,10 +484,44 @@ export class WorldScene extends Phaser.Scene {
     this.dexPanel = null;
   }
 
+  // ============ 存档面板 ============
+  private openSave() {
+    if (this.savePanel) { this.closeSave(); return; }
+    if (this.bagPanel) this.closeBag();
+    if (this.dexPanel) this.closeDex();
+    this.savePanel = new SavePanel({
+      scene: this,
+      width: MAP_W,
+      height: MAP_H,
+      player: this.player,
+      toast: (msg) => this.showToast(msg),
+      onSave: () => saveGame(this.player),
+      onNewGame: () => this.startNewGame(),
+      onClose: () => { this.savePanel = null; },
+    });
+  }
+
+  private closeSave() {
+    this.savePanel?.close();
+    this.savePanel = null;
+  }
+
+  /** 清档后从头开始：直接重启整个游戏，让 BootScene 走「无存档」分支 */
+  private startNewGame() {
+    // 先掐掉定时自动存档，避免重新加载前把旧进度又写回 localStorage
+    this.autoSaveTimer?.remove();
+    this.autoSaveTimer = undefined;
+    this.suppressSave = true;
+    clearSave();
+    const url = new URL(window.location.href);
+    url.searchParams.set('reset', '1');
+    window.location.replace(url.toString());
+  }
+
   // ============ 主循环 ============
   update(time: number, delta: number) {
     this.handleRespawns(time);
-    if (this.battling && !this.bagPanel && !this.dexPanel) {
+    if (this.battling && !this.anyPanelOpen) {
       this.tickAccumulator += Math.min(delta, 100);
       while (this.tickAccumulator >= TICK_MS && this.battle) {
         step(this.battle, TICK_MS);
@@ -592,11 +634,12 @@ export class WorldScene extends Phaser.Scene {
   private handleKeys() {
     const K = Phaser.Input.Keyboard.JustDown;
     if (K(this.keys.P)) { this.autoSave(); this.showToast('已存档'); }
-    if (K(this.keys.ESC)) { this.closeBag(); this.closeDex(); return; }
+    if (K(this.keys.ESC)) { if (!this.closeTopPanel()) { this.closeBag(); this.closeDex(); } return; }
     if (K(this.keys.I)) { this.openBag(); return; }
     if (K(this.keys.D)) { this.openDex(); return; }
+    if (K(this.keys.K)) { this.openSave(); return; }
     // 面板打开时屏蔽战斗操作
-    if (this.bagPanel || this.dexPanel) return;
+    if (this.anyPanelOpen) return;
     if (this.battle) {
       if (K(this.keys.ONE)) this.useSkill(0);
       if (K(this.keys.TWO)) this.useSkill(1);
@@ -829,7 +872,20 @@ export class WorldScene extends Phaser.Scene {
     this.time.delayedCall(1800, () => this.toastText.setVisible(false));
   }
 
+  private get anyPanelOpen(): boolean {
+    return !!(this.bagPanel || this.dexPanel || this.savePanel);
+  }
+
+  /** ESC 只关最上层面板，没有面板时返回 false */
+  private closeTopPanel(): boolean {
+    if (this.savePanel) { this.closeSave(); return true; }
+    if (this.bagPanel) { this.closeBag(); return true; }
+    if (this.dexPanel) { this.closeDex(); return true; }
+    return false;
+  }
+
   private autoSave() {
+    if (this.suppressSave) return;
     saveGame(this.player);
     this.updateHUD();
   }
