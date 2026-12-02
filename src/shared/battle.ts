@@ -52,6 +52,10 @@ function useMove(state: BattleState, attacker: Combatant, defender: Combatant, m
   if (!move) return;
   const rng = rngOf(state);
 
+  // 上报出招，让渲染层播特效。放在最前面：只要真的打出去了就演，
+  // 未命中由渲染层自己决定要不要「空放」，比在逻辑层判断更灵活。
+  state.onMove?.(attacker.side, moveId);
+
   attacker.monster.moves.forEach((slot) => {
     if (slot.moveId === moveId) slot.pp = Math.max(0, slot.pp - 1);
   });

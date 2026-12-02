@@ -57,11 +57,20 @@ npm run dev
 | 捕捉概率 | `src/shared/battle.ts` | `tryCatch()` |
 | 加怪 / 加技能 / 加道具 / 相克表 | `src/shared/data.ts` | 三个 `Record` 常量，加完就自动进游戏 |
 | 存档字段 | `src/shared/save.ts` | 见下面第 6 节，**有硬规矩**；清洗逻辑在 `sanitizePlayer()` |
-| 背包 / 图鉴 / 存档面板 | `src/client/ui/`、`WorldScene.openBag/openDex/openSave` | 面板都是独立 Container，`ESC` 走 `closeTopPanel()` 逐层关 |
+| 背包 / 图鉴 / 存档面板 | `src/client/ui/`、`WorldScene.openBag/openDex/openSave` | 面板都是独立 Container，纯 Canvas 手绘无 DOM；`ESC` 走 `closeTopPanel()` 逐层关 |
+| **金币怎么赚、怎么花** | `src/shared/shop.ts` | 全部规则。`START_MONEY` / `SELL_RATIO` / `buyItem()` / `sellItem()` / `sellMonster()` |
+| **商品价格** | `src/shared/data.ts` | 每个道具的 `price` 字段，改完商店自动生效（`buyPrice()` 直接读它） |
+| **卖精灵值多少钱** | `src/shared/shop.ts` | `sellMonsterPrice()`，`√等级 × 28 × 种族值系数`，非线性防刷 |
+| **队伍 ⇄ 箱子怎么搬** | `src/shared/shop.ts` | `moveToBox()` / `moveToParty()`，「队伍不能空」「不能超 6 只」都在这拦 |
+| 商店面板（买/卖） | `src/client/ui/ShopPanel.ts` | 两个 tab；`buildBuyList()` / `buildSellList()`；钱不够置灰 |
+| 箱子面板 | `src/client/ui/BoxPanel.ts` | 左队伍右箱子；`drawMonsterRow()` 画一行；`refresh()` 全量重画 |
 | 地图绘制、野生怪刷新点 | `src/client/scenes/WorldScene.ts` | `drawMap()` / `GRASS_PATCHES` / `anchorForSlot()` |
 | 野怪待机与游荡行为 | 同上 | `moveWilds()` |
 | 战斗 HUD、血条、名牌 | 同上 | `createHUD()` / `updateFloatingBars()` / `refreshBattle()` |
-| 背包 / 图鉴面板 | 同上 | `openBag()` / `openDex()`（纯 Canvas 手绘，无 DOM） |
+| **精灵本体的形变动画** | `src/client/fx/SpriteRig.ts` | 全部。`applyDeform()` 逐顶点写形变，`setPose()` 切六种姿态 |
+| **攻击特效（按属性分流）** | `src/client/fx/AttackFx.ts` | 入口 `play(element, from, to, power)`；11 个私有方法一属性一个 |
+| **异常状态特效（贴身上）** | `src/client/fx/StatusFx.ts` | `setStatus()` 差量切换；每个状态一个 `buildXxx()` |
+| 一次出招怎么演（姿态 + 特效 + 命中） | `WorldScene.playMoveFx()` | 由 `battle.onMove` 回调进来，玩家/野怪同一条路径 |
 | 开局队伍与野生怪等级 | `src/client/scenes/BootScene.ts` | `create()` |
 
 判断标准只有一条：**这条规则会不会影响「战斗结果」？** 会 → 放 `shared/`；只是「看起来怎样」→ 放 `client/`。
@@ -77,6 +86,10 @@ npm run dev
 5. **不要新增运行时依赖。** 现在整个游戏只有一个 `phaser`。加一个 UI 框架、一个动画库，换来的是一堆跟 Phaser 生命周期打架的问题。
 6. **所有坐标按 960×540 设计。** 加 UI 前先想清楚 `Scale.FIT` 缩放下鼠标点击要换算（见第 5 节第 1 条坑）。
 7. **调参只改常量，不改公式。** 手感不对先动 `TICK_MS` / `GLOBAL_CD_MS` / `SP_PER_SECOND` / 伤害系数这几个数，改公式会让已有存档的数值平衡一起崩。
+8. **特效不参与任何判定。** `fx/` 三个文件只读 `shared/` 的状态来「演」，不许反向写 `monster.status`、不许算伤害。判断逻辑全在 `shared/`，渲染层看结果画图。
+9. **精灵不是 Container。** `SpriteRig` 内部是 Mesh2D，塞进 Container 会静默不渲染。要移动精灵就 `rig.setPosition()`，名牌/热区/阴影跟着手动同步（见第 5 节 ⑩）。
+10. **经济规则不许写进面板。** 买卖、定价、能不能搬箱子全在 `shared/shop.ts`，面板只做「调函数 → 把结果画出来」。`TradeResult { ok, msg, delta }` 就是界面唯一需要知道的契约——`delta` 用来看是否显示 +/-, `ok` 决定要不要 `onChange` 刷新和存档。
+11. **面板全量重画，不做增量同步。** 商品不到 20 个，`refresh()` 里 `removeAll(true)` 再重建，比写「哪个格子该更新」省事且不会漏。这条对 `ShopPanel` / `BoxPanel` 都适用。
 
 ---
 
@@ -90,8 +103,11 @@ npm run dev
 | `GLOBAL_CD_MS` | 450 | 两次动作的最小间隔。这是「手速上限」，改小手感更快也更乱 |
 | `SP_PER_SECOND` | 12 | 技能资源回复速度，直接决定战斗节奏快慢 |
 | `LOG_MAX` | 40 | 战斗日志保留行数 |
-| `IDLE_BOB_AMP` / `IDLE_BOB_SPEED` | 2.0 / 2.6 | 站着的上下起伏幅度与频率 |
-| `WALK_BOB_AMP` / `WALK_BOB_SPEED` | 3.0 / 9 | 走路颠簸，故意比待机明显 |
+| `SpriteRig.BASE_SIZE` | 40 | 形变网格的基准边长，所有形变幅度按它换算 |
+| `SpriteRig` 网格密度 | 6 × 6 | 顶点太少形变发硬，太多每帧改写成本上去。**改这个只动 `COLS`/`ROWS`** |
+| `SpriteRig` 呼吸/摇摆幅度 | `breatheAmp` 0.012 / `swayAmp` 1.1 | `applyDeform()` 里各姿态自己覆盖，改之前先看清是哪一段 |
+| 出招/受击姿态持续 | 420 / 300 ms（变化技 180） | `playMoveFx()` 里的 `setPose(pose, duration)` |
+| `AttackFx` 规模系数 | `0.7 + power/120`，夹 0.7–1.9 | 威力 40 是 1.0 基准，大招自动更大 |
 | 野怪移动间隔 | `rng.int(2600, 7000)` ms | 待机多久挪一步 |
 | 野怪单步距离 | 18–46 px | 一步走多远，速度写死 34px/s |
 | 野怪数量 | 7 | `BootScene` 里循环次数，加多会挤 |
@@ -136,6 +152,53 @@ node -e "import('/tmp/data.mjs').then(m=>console.log(Object.keys(m.SPECIES).leng
 **⑨ 不要相信「按钮点了没反应」这句话**
 之前判断过两次，一次是坐标错，一次是「没能逃走！」——那是概率判定失败，不是 bug。先看战斗日志里有没有输出。
 
+**⑩ Mesh2D 的四条硬约束（形变精灵全靠它）**
+Phaser 4.2 的 `add.mesh2d()` 能逐顶点改形，但有四个不会报错、只会显示错的地方，全部写在 `SpriteRig.ts` 顶部注释里：
+1. **`indices` 必须按 `TL,BL,TR` + `BL,TR,BR` 提交**。渲染器 `SubmitterMeshToQuad._submitQuad(a,b,c,d)` 按 `a=TL, b=BL, c=TR, d=BR` 取角，顺序错了贴图会被拉成斜的，**不报错**。
+2. **绝对不能放进 Container**。放进 Container 后完全不渲染，静默失败、控制台干净。所以精灵、名牌、点击热区、阴影全部是平级对象，靠 `setPosition()` 手动同步。`WildEntity` 的注释写明了这条，别再想「塞进一个容器里管位置」。
+3. **必须手写 `setSize(w,h)`**。Mesh2D 不从顶点推导尺寸，`width/height` 是 0 时 `setOrigin()` 完全失效。
+4. **`vertices` 每帧会被渲染器原地改写成屏幕坐标**。要形变必须自己留一份 `baseVerts` 副本，每帧从副本重算，直接读 `mesh.vertices` 当基准会越改越歪。
+
+另外 `setVertexRoundMode('off')` 要开，否则顶点取整让形变出现抖动。
+
+**⑪ `Graphics` 的三条陷阱**
+1. **alpha 不能逐点渐变**。`fillPath()` 只认最后一次 `fillStyle`，同一路径里给不同点设不同 alpha 是无效的。想要渐变尾巴就**逐段 `fillStyle + beginPath + fillPath`**，一段一个色。
+2. **`setScale` 必须写在 `tweens.add` 之前**。写在后面会被 tween 的起始值覆盖，看起来像「缩放没生效」。
+3. **默认 `add.graphics()` 原点在 (0,0)**，用绝对坐标画完再 tween `scale`，会绕画布左上角放大，整个图形飞出屏幕。正解是 `add.graphics({ x, y })` + 用局部坐标绘制，只 tween 位置不 tween 缩放。
+
+**⑫ headless 截图验收特效，有两个工具级陷阱**
+1. **`--virtual-time-budget` 只推进 `setTimeout`，不推进 rAF。** Phaser 默认主循环走 rAF，虚拟时钟下几乎不动，于是「页面加载完了但 `step()` 从没跑过」，`?demo=1` 看起来没触发战斗、`delayedCall` 也不触发。验收页要给 `fps: { forceSetTimeOut: true, target: 60 }` 让主循环走 `setTimeout`，才能真跑起来。
+2. **短命特效（300–600ms）截不到。** 「跑到 X 毫秒取一张图」和「特效只活半秒」天然对不上。做法是在验收页用 `setInterval(350)` 循环反复触发出招/状态，随便哪一帧都能截到。
+3. 顺带的：Chrome 原生程序**不认 Git Bash 的相对路径**，`--screenshot` 必须给 `E:/...` 绝对路径；`canvas.toDataURL()` 需要 `render: { preserveDrawingBuffer: true }`；40px 的精灵区域要裁出来放大到 500px+ 才看得清电弧/Z 字的实际落点，看 140px 全图目视一定漏。
+
+**⑬ 测状态特效别直接调 `setStatus()`**
+`refreshBattle()` 每帧都会按 `monster.status` 重新同步，直接调 `statusFx.setStatus()` 会被立刻覆盖回 `none`。要测就改**逻辑状态**：`monster.status = xxx` 且**同时把 `statusTurns` 设成 99**——否则 `tickStatus()` 会当场判定「醒了过来」，睡眠/中毒立刻被清掉。
+
+**⑭ 从队伍里删怪，出场位会被连续修正两次**
+`player.party.splice()` 之后，`activeIndex` 的修正是三个互相干扰的分支：越界夹取、删的就是场上那只、删的在前面导致索引偏移。写错顺序就会「先夹到 1，再被 `--` 减到 0」，指到错误的怪身上。
+
+正确顺序是**先用 splice 前的 `inParty` 判断关系，再夹取**：
+
+```ts
+const removedBeforeActive = inParty < player.activeIndex;
+const removedActive = inParty === player.activeIndex;
+player.party.splice(inParty, 1);
+
+if (removedActive) {
+  const alive = player.party.findIndex((m) => m.hp > 0);
+  player.activeIndex = alive >= 0 ? alive : 0;
+} else if (removedBeforeActive) {
+  player.activeIndex--;
+}
+if (player.activeIndex >= player.party.length) player.activeIndex = player.party.length - 1;
+```
+
+**顺序反了就会出错，顺序对了才对**——所以越界夹取要放最后。
+
+**⑮ 「PP 够不够用」别拿招式最大值来兜底**
+`isUsable()` 最初写成 `s.pp > 0 || (MOVES[s.moveId]?.pp ?? 0) > 0`，后半段恒为真（合法招式的最大 PP 必然 > 0），结果 PP 全空的怪也被判成「可用」，箱子界面标不出灰。正确写法只看当前值：`m.hp > 0 && m.moves.some((s) => s.pp > 0)`。
+这类「拿上限当兜底」的错误在写资源判定时特别容易犯，因为看起来像在「防御性地多查一个条件」。
+
 ---
 
 ## 6. 存档格式：加字段有硬规矩
@@ -154,19 +217,23 @@ node -e "import('/tmp/data.mjs').then(m=>console.log(Object.keys(m.SPECIES).leng
 
 **改 `version` 号意味着老存档直接作废**，除非你写迁移函数。不到万不得已别动它。
 
-测试：`node` 直接跑 `tests/save.test.ts`（esbuild 打包后执行，40+ 条断言），覆盖往返、脏档、非法输入。
+测试：`npm test` 会连跑两个文件（`tests/save.test.ts` + `tests/shop.test.ts`），共 **97 条断言**。前者覆盖存档往返、脏档、非法输入；后者覆盖买卖边界、钱不够、卖最后一只、出场位修正、PP 全空判定。
+
+> **`tsconfig.json` 只检查 `src/`，不检查 `tests/`**。所以给 `PlayerState` 加字段后，哪怕 `tests/` 里的手工构造对象缺这个字段，`tsc` 也不会报错——但运行时可能读出 `undefined`。加字段时顺手搜一下 `tests/` 里的 `fresh()`。
 
 ---
 
 ## 7. 下次开工的优先级（P0，按顺序）
 
-这两件是「影响可玩性」的，做完再谈内容量。详细论证见 `设计文档.md` 第六节。
+**P0 三项已全部完成**（存档 2026-11-30，商店与箱子 2026-12-02）。下一步从这里挑：
 
-1. **商店** —— `ITEMS` 里每个道具都已经有 `price` 字段了，只缺一个买卖界面和「金币」来源（打赢给钱 / 卖怪）。
-2. **箱子管理界面** —— `player.box` 已经在存数据了，但玩家看不到、也换不进球队伍，抓多了等于黑洞。
+1. **多张地图与传送** —— 现在只有一张图，打完就无事可做。这是提升可玩性最直接的一步。
+2. **NPC 与剧情** —— 有了金币和商店，就可以做「卖药的商人」「道馆门口拦路的训练家」。
+3. **音效** —— 每次出招都是静音，打击感差一截。
 
-> **存档已做完（2026-11-30）**：本地自动存档 + `K` 面板（概况 / 立即存档 / 重新开始）。**导出导入功能用户明确说暂时不做**，别再主动加——真要加时注意 `pickSaveFile()` 的取消判定坑（`change` 与 `focus` 的竞态）。
-
+> **已完成记录**：
+> - **存档（2026-11-30）**：本地自动存档 + `K` 面板（概况 / 立即存档 / 重新开始）。**导出导入功能用户明确说暂时不做**，别再主动加——真要加时注意 `pickSaveFile()` 的取消判定坑（`change` 与 `focus` 的竞态）。
+> - **金币 + 商店 + 箱子（2026-12-02）**：`shared/shop.ts` 纯规则层 + `ShopPanel` / `BoxPanel` 两个面板。金币来源是打赢掉落、卖道具、卖精灵；`M` 开商店、`X` 开箱子，战斗中禁止打开。
 
 之后才是 P1 内容量（怪种、地图、NPC）、P2 系统深度（特性/携带道具/EV/能力等级/冰冻）、P3 联机（Colyseus 直接复用 `shared/`）。
 

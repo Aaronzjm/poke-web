@@ -3,6 +3,7 @@ import { RNG } from '../../shared/rng';
 import { createMonster } from '../../shared/damage';
 import { SPECIES_IDS } from '../../shared/data';
 import { loadGame, clearSave } from '../../shared/save';
+import { START_MONEY } from '../../shared/shop';
 import type { Monster, PlayerState } from '../../shared/types';
 
 export class BootScene extends Phaser.Scene {
@@ -43,6 +44,7 @@ export class BootScene extends Phaser.Scene {
       },
       badges: 0,
       wins: 0,
+      money: START_MONEY,
     };
 
     // 野生怪等级随队伍平均水平浮动，保证有得打

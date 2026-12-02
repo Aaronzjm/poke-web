@@ -5,12 +5,30 @@ import { RNG } from '../../shared/rng';
 import { createBattle, step, applyInput, TICK_MS } from '../../shared/battle';
 import { saveGame, clearSave } from '../../shared/save';
 import { SavePanel } from '../ui/SavePanel';
-import type { BattleState, Monster, PlayerState, ItemDef } from '../../shared/types';
+import { ShopPanel } from '../ui/ShopPanel';
+import { BoxPanel } from '../ui/BoxPanel';
+import { SpriteRig } from '../fx/SpriteRig';
+import { AttackFx } from '../fx/AttackFx';
+import { StatusFx } from '../fx/StatusFx';
+import type { BattleState, Monster, PlayerState } from '../../shared/types';
 
+/**
+ * 场上的野生精灵。
+ *
+ * 注意 `sprite` 是 SpriteRig 而不是 Container：
+ * Mesh2D 放进 Container 会静默不渲染，所以精灵、名牌、点击热区、阴影
+ * 全部是平级的独立对象，每次移动时由本实体统一同步，别再想「塞进一个容器里」。
+ */
 interface WildEntity {
   monster: Monster;
-  sprite: Phaser.GameObjects.Container;
+  /** 形变精灵本体（Mesh2D） */
+  rig: SpriteRig;
+  /** 头顶名牌，战斗中隐藏 */
+  label: Phaser.GameObjects.Text;
+  /** 点击热区，独立维护，不随形变抖动 */
   hitbox: Phaser.GameObjects.Rectangle;
+  /** 异常状态特效 */
+  statusFx: StatusFx;
   homeX: number;
   homeY: number;
   phase: number;
@@ -19,13 +37,9 @@ interface WildEntity {
   walkUntil: number;
   tx: number;
   ty: number;
+  /** 走动方向，用于翻转朝向 */
+  facing: number;
 }
-
-// 待机起伏幅度（像素）与频率
-const IDLE_BOB_AMP = 2.0;
-const IDLE_BOB_SPEED = 2.6;
-const WALK_BOB_AMP = 3.0;
-const WALK_BOB_SPEED = 9;
 
 const MAP_W = 960;
 const MAP_H = 540;
@@ -36,10 +50,16 @@ const GRASS_PATCHES = [
   { x: 600, y: 280, w: 240, h: 130 },
 ];
 
+/** 场上精灵的显示尺寸 */
+const WILD_SIZE = 44;
+const PLAYER_SIZE = 40;
+
 export class WorldScene extends Phaser.Scene {
   private player!: PlayerState;
   private wilds: WildEntity[] = [];
-  private playerSprite!: Phaser.GameObjects.Container;
+  private playerRig!: SpriteRig;
+  private playerStatusFx!: StatusFx;
+  private attackFx!: AttackFx;
   private cursors!: Phaser.Types.Input.Keyboard.CursorKeys;
   private wasd!: Record<string, Phaser.Input.Keyboard.Key>;
   private keys!: Record<string, Phaser.Input.Keyboard.Key>;
@@ -49,6 +69,8 @@ export class WorldScene extends Phaser.Scene {
   private battling = false;
 
   private hudText!: Phaser.GameObjects.Text;
+  /** 金币单独一行放在按钮下方，避免把 HUD 主行撑到按钮上 */
+  private moneyText!: Phaser.GameObjects.Text;
   private hintText!: Phaser.GameObjects.Text;
   private logText!: Phaser.GameObjects.Text;
   private toastText!: Phaser.GameObjects.Text;
@@ -81,6 +103,8 @@ export class WorldScene extends Phaser.Scene {
   private bagPanel: Phaser.GameObjects.Container | null = null;
   private dexPanel: Phaser.GameObjects.Container | null = null;
   private savePanel: SavePanel | null = null;
+  private shopPanel: ShopPanel | null = null;
+  private boxPanel: BoxPanel | null = null;
   private autoSaveTimer?: Phaser.Time.TimerEvent;
   private suppressSave = false;
 
@@ -106,7 +130,7 @@ export class WorldScene extends Phaser.Scene {
 
     this.cursors = this.input.keyboard!.createCursorKeys();
     this.wasd = this.input.keyboard!.addKeys('W,A,S,D') as Record<string, Phaser.Input.Keyboard.Key>;
-    this.keys = this.input.keyboard!.addKeys('ONE,TWO,THREE,FOUR,FIVE,SIX,SEVEN,EIGHT,B,G,R,SPACE,P,I,D,K,ESC') as Record<string, Phaser.Input.Keyboard.Key>;
+    this.keys = this.input.keyboard!.addKeys('ONE,TWO,THREE,FOUR,FIVE,SIX,SEVEN,EIGHT,B,G,R,SPACE,P,I,D,K,M,X,ESC') as Record<string, Phaser.Input.Keyboard.Key>;
 
     this.createFloatingBars();
     this.createActionBar();
@@ -118,8 +142,9 @@ export class WorldScene extends Phaser.Scene {
 
     const params = new URLSearchParams(window.location.search);
     this.staticWilds = params.get('static') === '1';
+    // ?demo=1 调试用：进图直接开打，方便截图验收战斗特效
     if (params.get('demo') === '1' && this.wilds.length > 0) {
-      this.time.delayedCall(400, () => this.startBattle(this.wilds[0]!));
+      this.startBattle(this.wilds[0]!);
     }
     this.autoSaveTimer = this.time.addEvent({
       delay: 15000, loop: true, callback: () => { if (!this.battling) this.autoSave(); },
@@ -144,20 +169,32 @@ export class WorldScene extends Phaser.Scene {
   }
 
   private createPlayer() {
-    const c = this.add.container(480, 285);
-    c.add(this.add.ellipse(0, 14, 26, 9, 0x000000, 0.4));
     const p = this.player.party[this.player.activeIndex]!;
-    const img = this.add.image(0, -4, `sp-${p.speciesId}`).setDisplaySize(34, 34);
-    img.setName('sprite');
-    c.add(img);
-    c.setDepth(50);
-    this.playerSprite = c;
+    this.playerRig = new SpriteRig({
+      scene: this,
+      x: 480,
+      y: 285,
+      textureKey: `sp-${p.speciesId}`,
+      size: PLAYER_SIZE,
+      depth: 50,
+      phase: 0,
+    });
+    this.playerRig.setFacing(1);
+    // 状态特效贴着身体走，靠 getBody 每帧取位置，不需要手动同步
+    this.playerStatusFx = new StatusFx(
+      this,
+      () => ({ x: this.playerRig.x, y: this.playerRig.y, size: this.playerRig.size }),
+      118,
+      0,
+    );
+    this.attackFx = new AttackFx(this, 112);
   }
 
   private updatePlayerSprite() {
     const p = this.player.party[this.player.activeIndex]!;
-    const img = this.playerSprite.getByName('sprite') as Phaser.GameObjects.Image;
-    if (img) img.setTexture(`sp-${p.speciesId}`).setDisplaySize(34, 34);
+    this.playerRig.setTexture(`sp-${p.speciesId}`);
+    // 换怪后状态特效要跟着新怪走（非战斗换怪不经过 refreshBattle）
+    this.playerStatusFx.setStatus(p.status);
   }
 
   /** 每个 slot 对应唯一的固定锚点，避免刷新后多只怪落在同一格 */
@@ -180,34 +217,54 @@ export class WorldScene extends Phaser.Scene {
       const rng = new RNG(this.rngSeed + i * 7919 + this.respawnQueue.length * 131);
       const x = anchor.x + rng.int(-8, 8);
       const y = anchor.y + rng.int(-6, 6);
-      const c = this.add.container(x, y);
-      c.add(this.add.ellipse(0, 15, 26, 9, 0x000000, 0.35));
-      const img = this.add.image(0, -6, `sp-${monster.speciesId}`).setDisplaySize(38, 38);
-      img.setName('sprite');
-      c.add(img);
-      const label = this.add.text(0, -30, `${speciesName(monster.speciesId)} Lv${monster.level}`, {
+
+      // 精灵本体：Mesh2D，形变全靠 SpriteRig
+      const rig = new SpriteRig({
+        scene: this,
+        x,
+        y,
+        textureKey: `sp-${monster.speciesId}`,
+        size: WILD_SIZE,
+        depth: 20,
+        // 相位必传，项目禁止 Math.random，用它让每只怪不同步
+        phase: (i * 1.7) % (Math.PI * 2),
+      });
+
+      // 头顶名牌：独立对象，跟随精灵但不受形变影响
+      const label = this.add.text(x, y - WILD_SIZE * 0.78, `${speciesName(monster.speciesId)} Lv${monster.level}`, {
         fontFamily: 'monospace', fontSize: '11px', color: '#ffffff',
         backgroundColor: '#000000aa', padding: { x: 3, y: 2 },
-      }).setOrigin(0.5);
-      c.add(label);
-      label.setName('label');
-      c.setDepth(20);
+      }).setOrigin(0.5).setDepth(22);
+
+      // 点击热区：固定尺寸，不跟着形变抖
       const hitbox = this.add.rectangle(x, y, 54, 54, 0xffffff, 0)
         .setInteractive({ useHandCursor: true }).setDepth(21);
       hitbox.on('pointerdown', () => {
         const ent = this.wilds.find((w) => w.hitbox === hitbox);
         if (!this.battling && ent) this.startBattle(ent);
       });
+
       const rng2 = new RNG(this.rngSeed + i * 7919 + 17);
+      const phase = rng2.float() * Math.PI * 2;
+
+      const statusFx = new StatusFx(
+        this,
+        () => ({ x: rig.x, y: rig.y, size: rig.size }),
+        118,
+        phase,
+      );
+
       this.wilds.push({
-        monster, sprite: c, hitbox,
+        monster, rig, label, hitbox, statusFx,
         homeX: x, homeY: y,
-        phase: rng2.float() * Math.PI * 2,
+        phase,
         state: 'idle',
         nextMoveAt: rng2.int(2200, 6500),
         walkUntil: 0,
         tx: x, ty: y,
+        facing: -1,
       });
+      statusFx.setStatus(monster.status);
     });
   }
 
@@ -302,7 +359,7 @@ export class WorldScene extends Phaser.Scene {
       backgroundColor: '#00000099', padding: { x: 7, y: 4 },
     }).setDepth(110);
     this.hintText = this.add.text(MAP_W / 2, 424,
-      'WASD 移动 · 空格/点击 开战 · 1-4 技能 · 5-8 换怪 · B 球 · G 防 · R 逃 · I 背包 · D 图鉴 · K 存档',
+      'WASD 移动 · 空格 开战 · 1-4 技能 · 5-8 换怪 · B 球/G 防/R 逃 · I 背包 · D 图鉴 · M 商店 · X 箱子 · K 存档',
       { fontFamily: 'monospace', fontSize: '12px', color: '#cccccc', backgroundColor: '#00000077', padding: { x: 6, y: 3 } })
       .setOrigin(0.5).setDepth(110);
     this.logText = this.add.text(12, 38, '', {
@@ -324,16 +381,24 @@ export class WorldScene extends Phaser.Scene {
       bg.on('pointerdown', cb);
       return [bg, t];
     };
-    // 三个按钮从右往左排，最右留 12px 边距（按 68 宽算中心点）
-    btn(MAP_W - 178, '背包 I', () => this.openBag());
-    btn(MAP_W - 104, '图鉴 D', () => this.openDex());
-    btn(MAP_W - 30, '存档 K', () => this.openSave());
+    // 五个按钮从右往左排，最右留 12px 边距（按 68 宽算中心点 = MAP_W-46）
+    btn(MAP_W - 46, '存档 K', () => this.openSave());
+    btn(MAP_W - 120, '箱子 X', () => this.openBox());
+    btn(MAP_W - 194, '商店 M', () => this.openShop());
+    btn(MAP_W - 268, '图鉴 D', () => this.openDex());
+    btn(MAP_W - 342, '背包 I', () => this.openBag());
+
+    // 金币单独一行贴在按钮下方：塞进 hudText 会让主行顶到按钮上
+    this.moneyText = this.add.text(MAP_W - 12, 46, '', {
+      fontFamily: 'monospace', fontSize: '13px', color: '#ffe066',
+      backgroundColor: '#00000077', padding: { x: 6, y: 2 },
+    }).setOrigin(1, 0).setDepth(110);
   }
 
   // ============ 背包面板 ============
   private openBag() {
     if (this.bagPanel) { this.closeBag(); return; }
-    if (this.dexPanel) this.closeDex();
+    this.closeOthers('bag');
     const panel = this.add.container(0, 0).setDepth(200);
     const shade = this.add.rectangle(MAP_W / 2, MAP_H / 2, MAP_W, MAP_H, 0x000000, 0.78);
     panel.add(shade);
@@ -430,7 +495,7 @@ export class WorldScene extends Phaser.Scene {
   // ============ 图鉴面板 ============
   private openDex() {
     if (this.dexPanel) { this.closeDex(); return; }
-    if (this.bagPanel) this.closeBag();
+    this.closeOthers('dex');
     const panel = this.add.container(0, 0).setDepth(200);
     panel.add(this.add.rectangle(MAP_W / 2, MAP_H / 2, MAP_W, MAP_H, 0x000000, 0.82));
     panel.add(this.add.rectangle(MAP_W / 2, MAP_H / 2, 860, 480, 0x182028, 0.98).setStrokeStyle(2, 0x66ddaa));
@@ -487,8 +552,7 @@ export class WorldScene extends Phaser.Scene {
   // ============ 存档面板 ============
   private openSave() {
     if (this.savePanel) { this.closeSave(); return; }
-    if (this.bagPanel) this.closeBag();
-    if (this.dexPanel) this.closeDex();
+    this.closeOthers('save');
     this.savePanel = new SavePanel({
       scene: this,
       width: MAP_W,
@@ -518,6 +582,74 @@ export class WorldScene extends Phaser.Scene {
     window.location.replace(url.toString());
   }
 
+  // ============ 商店面板 ============
+  private openShop() {
+    if (this.shopPanel) { this.closeShop(); return; }
+    // 战斗中买球、卖怪都会破坏 battle.player.monster 的引用关系（卖掉的正是场上那只时
+    // 战斗还在跑但队伍里已经没有它了），干脆和正作一样禁掉
+    if (this.battling) { this.showToast('战斗中无法使用商店'); return; }
+    this.closeOthers('shop');
+    this.shopPanel = new ShopPanel({
+      scene: this,
+      width: MAP_W,
+      height: MAP_H,
+      player: this.player,
+      // 交易成功后统一在这里收口：提示 + 刷 UI + 存档
+      onChange: (msg) => {
+        this.showToast(msg);
+        this.refreshPartyBar();
+        this.updatePlayerSprite();
+        this.autoSave();
+      },
+      onClose: () => { this.shopPanel = null; },
+    });
+  }
+
+  private closeShop() {
+    this.shopPanel?.close();
+    this.shopPanel = null;
+  }
+
+  // ============ 箱子面板 ============
+  private openBox() {
+    if (this.boxPanel) { this.closeBox(); return; }
+    if (this.battling) { this.showToast('战斗中无法整理箱子'); return; }
+    this.closeOthers('box');
+    this.boxPanel = new BoxPanel({
+      scene: this,
+      width: MAP_W,
+      height: MAP_H,
+      player: this.player,
+      onChange: (msg) => {
+        this.showToast(msg);
+        this.refreshPartyBar();
+        // 搬动可能换掉场上的那只，精灵贴图和状态特效都得跟着换
+        this.updatePlayerSprite();
+        this.autoSave();
+      },
+      onClose: () => { this.boxPanel = null; },
+    });
+  }
+
+  private closeBox() {
+    this.boxPanel?.close();
+    this.boxPanel = null;
+  }
+
+  /**
+   * 面板互斥：开一个就关掉其余所有。
+   *
+   * 以前每个 openXxx 里手写 `if (this.bagPanel) this.closeBag();`，
+   * 面板从 3 个涨到 5 个之后要写 4×5 组判断，漏一组就是两个面板叠着。
+   */
+  private closeOthers(keep: 'bag' | 'dex' | 'save' | 'shop' | 'box') {
+    if (keep !== 'bag') this.closeBag();
+    if (keep !== 'dex') this.closeDex();
+    if (keep !== 'save') this.closeSave();
+    if (keep !== 'shop') this.closeShop();
+    if (keep !== 'box') this.closeBox();
+  }
+
   // ============ 主循环 ============
   update(time: number, delta: number) {
     this.handleRespawns(time);
@@ -531,6 +663,8 @@ export class WorldScene extends Phaser.Scene {
       this.checkBattleEnd();
     }
     this.movePlayer(delta);
+    // 玩家精灵自己推进形变；野怪的 update 在 moveWilds 里跟着位置同步一起做
+    this.playerRig.update(delta);
     this.moveWilds(time, delta);
     this.handleKeys();
     this.updateFloatingBars();
@@ -557,86 +691,71 @@ export class WorldScene extends Phaser.Scene {
     if (this.cursors.up.isDown || this.wasd.W?.isDown) dy = -1;
     if (this.cursors.down.isDown || this.wasd.S?.isDown) dy = 1;
     if (dx !== 0 && dy !== 0) { dx *= 0.707; dy *= 0.707; }
-    this.playerSprite.x = Phaser.Math.Clamp(this.playerSprite.x + dx * speed * delta, 24, MAP_W - 24);
-    this.playerSprite.y = Phaser.Math.Clamp(this.playerSprite.y + dy * speed * delta, 24, 428);
 
-    const moving = dx !== 0 || dy !== 0;
-    const img = this.playerSprite.getByName('sprite') as Phaser.GameObjects.Image | null;
-    if (img) {
-      const t = this.time.now / 1000;
-      const bob = moving
-        ? Math.abs(Math.sin(t * 11)) * 3
-        : Math.sin(t * 2.4) * 1.6;
-      img.y = -4 - bob;
-      const breath = moving ? 1 + Math.sin(t * 22) * 0.05 : 1 + Math.sin(t * 2.4) * 0.02;
-      img.setDisplaySize(34 * breath, 34 * (2 - breath));
-    }
+    this.playerRig.setPosition(
+      Phaser.Math.Clamp(this.playerRig.x + dx * speed * delta, 24, MAP_W - 24),
+      Phaser.Math.Clamp(this.playerRig.y + dy * speed * delta, 24, 428),
+    );
+    // 只改朝向，不做上下平移——形变交给 SpriteRig
+    if (dx !== 0) this.playerRig.setFacing(dx);
   }
 
   private moveWilds(time: number, delta: number) {
     for (const w of this.wilds) {
-      const img = w.sprite.getByName('sprite') as Phaser.GameObjects.Image | null;
-
-      if (this.staticWilds) {
-        w.sprite.setPosition(w.homeX, w.homeY + Math.sin(time / 1000 * IDLE_BOB_SPEED + w.phase) * IDLE_BOB_AMP);
-        w.hitbox.setPosition(w.sprite.x, w.sprite.y);
-        continue;
-      }
-
-      // 不在战斗中、也不是当前被攻击目标时，才自由活动
+      // 战斗目标原地站定，别在打架时还能散步
       const frozen = this.battling && this.battleWild === w;
 
-      if (w.state === 'idle' && !frozen && time >= w.nextMoveAt) {
-        // 隔一段时间才挪一小段：在当前位置附近挑一个小目标点
-        const rng = new RNG(this.rngSeed + time + w.monster.uid.length * 101);
-        const ang = rng.float() * Math.PI * 2;
-        const dist = rng.int(18, 46);
-        w.tx = Phaser.Math.Clamp(w.homeX + Math.cos(ang) * dist, 40, MAP_W - 40);
-        w.ty = Phaser.Math.Clamp(w.homeY + Math.sin(ang) * dist * 0.7, 60, 400);
-        w.walkUntil = time + 900;
-        w.state = 'walk';
-      }
+      if (!this.staticWilds && !frozen) {
+        if (w.state === 'idle' && time >= w.nextMoveAt) {
+          // 隔一段时间才挪一小段：在当前位置附近挑一个小目标点
+          const rng = new RNG(this.rngSeed + time + w.monster.uid.length * 101);
+          const ang = rng.float() * Math.PI * 2;
+          const dist = rng.int(18, 46);
+          w.tx = Phaser.Math.Clamp(w.homeX + Math.cos(ang) * dist, 40, MAP_W - 40);
+          w.ty = Phaser.Math.Clamp(w.homeY + Math.sin(ang) * dist * 0.7, 60, 400);
+          w.walkUntil = time + 900;
+          w.state = 'walk';
+        }
 
-      if (w.state === 'walk' && !frozen) {
-        const dx = w.tx - w.homeX;
-        const dy = w.ty - w.homeY;
-        const d = Math.hypot(dx, dy);
-        const stepLen = 34 * delta / 1000; // 走动速度慢，像散步
-        if (d <= stepLen || time > w.walkUntil) {
-          w.homeX = w.tx; w.homeY = w.ty;
-          w.state = 'idle';
-          const rng = new RNG(this.rngSeed + time + 7 + w.monster.uid.length);
-          w.nextMoveAt = time + rng.int(2600, 7000); // 原地待机 2.6–7 秒
-        } else {
-          w.homeX += (dx / d) * stepLen;
-          w.homeY += (dy / d) * stepLen;
+        if (w.state === 'walk') {
+          const dx = w.tx - w.homeX;
+          const dy = w.ty - w.homeY;
+          const d = Math.hypot(dx, dy);
+          const stepLen = 34 * delta / 1000; // 走动速度慢，像散步
+          if (d <= stepLen || time > w.walkUntil) {
+            w.homeX = w.tx; w.homeY = w.ty;
+            w.state = 'idle';
+            const rng = new RNG(this.rngSeed + time + 7 + w.monster.uid.length);
+            w.nextMoveAt = time + rng.int(2600, 7000); // 原地待机 2.6–7 秒
+          } else {
+            w.homeX += (dx / d) * stepLen;
+            w.homeY += (dy / d) * stepLen;
+            if (dx !== 0) w.facing = dx > 0 ? 1 : -1;
+          }
         }
       }
 
-      const walking = w.state === 'walk' && !frozen;
-      const bob = walking
-        ? Math.abs(Math.sin(time / 1000 * WALK_BOB_SPEED + w.phase)) * WALK_BOB_AMP
-        : Math.sin(time / 1000 * IDLE_BOB_SPEED + w.phase) * IDLE_BOB_AMP;
+      const walking = !this.staticWilds && w.state === 'walk' && !frozen;
+      // 战斗中不碰 pose，否则会顶掉受击/出招的限时姿态
+      if (!frozen) w.rig.setPose(walking ? 'walk' : 'idle');
+      w.rig.setFacing(w.facing);
+      w.rig.setPosition(w.homeX, w.homeY);
+      w.rig.update(delta);
 
-      w.sprite.setPosition(w.homeX, w.homeY + bob);
-      if (img) {
-        // 待机时轻微呼吸缩放，走动时更有弹性
-        const base = 38;
-        const breath = walking
-          ? 1 + Math.sin(time / 1000 * WALK_BOB_SPEED * 2 + w.phase) * 0.06
-          : 1 + Math.sin(time / 1000 * IDLE_BOB_SPEED + w.phase) * 0.025;
-        img.setDisplaySize(base * breath, base * (2 - breath));
-      }
-      w.hitbox.setPosition(w.sprite.x, w.sprite.y);
+      // 名牌与热区是平级对象，位置靠这里手动同步
+      w.label.setPosition(w.homeX, w.homeY - WILD_SIZE * 0.78);
+      w.hitbox.setPosition(w.homeX, w.homeY);
     }
   }
 
   private handleKeys() {
     const K = Phaser.Input.Keyboard.JustDown;
     if (K(this.keys.P)) { this.autoSave(); this.showToast('已存档'); }
-    if (K(this.keys.ESC)) { if (!this.closeTopPanel()) { this.closeBag(); this.closeDex(); } return; }
+    if (K(this.keys.ESC)) { this.closeTopPanel(); return; }
     if (K(this.keys.I)) { this.openBag(); return; }
     if (K(this.keys.D)) { this.openDex(); return; }
+    if (K(this.keys.M)) { this.openShop(); return; }
+    if (K(this.keys.X)) { this.openBox(); return; }
     if (K(this.keys.K)) { this.openSave(); return; }
     // 面板打开时屏蔽战斗操作
     if (this.anyPanelOpen) return;
@@ -655,7 +774,7 @@ export class WorldScene extends Phaser.Scene {
     } else if (K(this.keys.SPACE) && this.wilds.length > 0) {
       let nearest = this.wilds[0]!, min = Infinity;
       for (const w of this.wilds) {
-        const d = Phaser.Math.Distance.Between(this.playerSprite.x, this.playerSprite.y, w.sprite.x, w.sprite.y);
+        const d = Phaser.Math.Distance.Between(this.playerRig.x, this.playerRig.y, w.rig.x, w.rig.y);
         if (d < min) { min = d; nearest = w; }
       }
       this.startBattle(nearest);
@@ -673,6 +792,8 @@ export class WorldScene extends Phaser.Scene {
     else seen.seen = true;
     const seed = (Date.now() ^ (this.rngSeed << 3)) >>> 0;
     this.battle = createBattle(active, wild.monster, seed);
+    // 逻辑层只上报「谁、打了什么」，具体怎么演由渲染层决定
+    this.battle.onMove = (side, moveId) => this.playMoveFx(side, moveId);
     this.battleWild = wild;
     this.battling = true;
     this.battleEndHandled = false;
@@ -684,8 +805,10 @@ export class WorldScene extends Phaser.Scene {
     this.hintText.setVisible(false);
     this.logText.setVisible(true);
     // 战斗中隐藏目标头顶名牌，避免与浮动血条重叠（血条已经显示名字和等级）
-    const label = wild.sprite.getByName('label') as Phaser.GameObjects.Text | null;
-    label?.setVisible(false);
+    wild.label.setVisible(false);
+    // 双方相对而站，先摆好朝向再让特效从「攻击方」飞出去
+    this.playerRig.setFacing(wild.rig.x > this.playerRig.x ? 1 : -1);
+    wild.rig.setFacing(this.playerRig.x > wild.rig.x ? 1 : -1);
     this.showToast(`野生的 ${speciesName(wild.monster.speciesId)} 出现了！`);
   }
 
@@ -695,6 +818,33 @@ export class WorldScene extends Phaser.Scene {
     if (!slot) return;
     const res = applyInput(this.battle, { type: 'skill', moveId: slot.moveId });
     if (!res.ok) this.showToast(res.msg); else this.flashTarget();
+  }
+
+  /**
+   * 真正「演」一次出招：姿态 + 属性特效 + 命中反馈。
+   * 由 BattleState.onMove 回调进来，玩家和野怪走同一条路径。
+   */
+  private playMoveFx(side: 'player' | 'wild', moveId: string) {
+    const move = MOVES[moveId];
+    const wild = this.battleWild;
+    if (!move || !wild) return;
+
+    const fromRig = side === 'player' ? this.playerRig : wild.rig;
+    const toRig = side === 'player' ? wild.rig : this.playerRig;
+    // 变化技是「施法」，攻击技是「前倾撞出去」，姿态不同
+    fromRig.setPose(move.power === 0 ? 'cast' : 'attack', 420);
+    this.time.delayedCall(150, () => {
+      // 变化技没有伤害，受击反应轻一点，别像被打了
+      toRig.setPose('hurt', move.power === 0 ? 180 : 300);
+    });
+
+    // 从身体中心略偏上发射，视觉上更像从胸口/嘴里喷出来
+    this.attackFx.play(
+      move.element,
+      { x: fromRig.x, y: fromRig.y - fromRig.size * 0.08 },
+      { x: toRig.x, y: toRig.y - toRig.size * 0.08 },
+      move.power || 24,
+    );
   }
 
   private throwBall() {
@@ -709,9 +859,9 @@ export class WorldScene extends Phaser.Scene {
     this.refreshBattle();
     this.autoSave();
     if (!this.battleWild) { this.ballInFlight = false; return; }
-    const tx = this.battleWild.sprite.x;
-    const ty = this.battleWild.sprite.y - 10;
-    const ballSprite = this.add.circle(this.playerSprite.x, this.playerSprite.y - 10, 7, 0xff5544)
+    const tx = this.battleWild.rig.x;
+    const ty = this.battleWild.rig.y - 10;
+    const ballSprite = this.add.circle(this.playerRig.x, this.playerRig.y - 10, 7, 0xff5544)
       .setStrokeStyle(2, 0xffffff).setDepth(130);
     this.tweens.add({
       targets: ballSprite, x: tx, y: ty, duration: 260, ease: 'Quad.easeOut',
@@ -755,13 +905,12 @@ export class WorldScene extends Phaser.Scene {
 
   private flashTarget() {
     if (!this.battleWild) return;
-    const img = this.battleWild.sprite.getByName('sprite') as Phaser.GameObjects.Image;
-    if (!img) return;
-    this.tweens.add({ targets: img, scaleX: img.scaleX * 1.15, scaleY: img.scaleY * 0.9, duration: 90, yoyo: true });
+    // 受击抖动交给 SpriteRig 的 hurt 姿态（顶点级形变），这里只负责跳伤害数字
     const m = this.battle?.log[this.battle.log.length - 1] ?? '';
     const dmg = m.match(/造成 (\d+) 点伤害/)?.[1];
     if (dmg) {
-      const floater = this.add.text(this.battleWild.sprite.x, this.battleWild.sprite.y - 30, `-${dmg}`, {
+      const t = this.battleWild.rig;
+      const floater = this.add.text(t.x, t.y - 30, `-${dmg}`, {
         fontFamily: 'monospace', fontSize: '18px', color: '#ffdd55', stroke: '#000000', strokeThickness: 3,
       }).setOrigin(0.5).setDepth(120);
       this.tweens.add({ targets: floater, y: floater.y - 36, alpha: 0, duration: 750, onComplete: () => floater.destroy() });
@@ -783,6 +932,10 @@ export class WorldScene extends Phaser.Scene {
       this.skillInfos[i]!.setText(cdMs > 0 ? `冷却 ${(cdMs / 1000).toFixed(1)}s` : `威力${move.power} PP${slot.pp} SP${move.spCost}`);
       this.skillCds[i]!.setVisible(cdMs > 0 || slot.pp <= 0 || b.player.sp < move.spCost);
     });
+
+    // 异常状态特效贴在身体上，这里同步双方当前状态（setStatus 内部是差量，重复调用不重建）
+    this.playerStatusFx.setStatus(b.player.monster.status);
+    this.battleWild?.statusFx.setStatus(b.wild.monster.status);
   }
 
   private checkBattleEnd() {
@@ -806,16 +959,25 @@ export class WorldScene extends Phaser.Scene {
       this.grantDrops();
     }
     if (phase === 'playerLose') {
-      const dead = this.player.party[this.player.activeIndex]!;
+      // 倒下的那只摆出倒地姿态，换上的那只自动回到 idle（setTexture 不重置 pose，
+      // 所以这里显式清一次，否则下一只出来就是躺着的）
+      this.playerRig.setPose('faint');
       const next = this.player.party.findIndex((m) => m.hp > 0);
-      if (next >= 0) { this.player.activeIndex = next; this.updatePlayerSprite(); }
-      else { healParty(this.player.party); this.showToast('全队力竭，已自动恢复'); }
+      if (next >= 0) {
+        this.player.activeIndex = next;
+        this.updatePlayerSprite();
+        this.playerRig.setPose('idle');
+      } else { healParty(this.player.party); this.playerRig.setPose('idle'); this.showToast('全队力竭，已自动恢复'); }
       this.refreshPartyBar();
     }
     if (this.battleWild) {
       const slot = this.wilds.indexOf(this.battleWild);
-      this.battleWild.sprite.destroy();
+      // 精灵、名牌、热区、状态特效都是平级对象，得逐个销毁，
+      // 只 destroy rig 会留下一块可点击的透明热区和残留中毒特效
+      this.battleWild.rig.destroy();
+      this.battleWild.label.destroy();
       this.battleWild.hitbox.destroy();
+      this.battleWild.statusFx.destroy();
       const idx = this.wilds.indexOf(this.battleWild);
       if (idx >= 0) this.wilds.splice(idx, 1);
       if (slot >= 0) this.respawnQueue.push({ at: this.time.now + 5000, index: slot });
@@ -835,7 +997,13 @@ export class WorldScene extends Phaser.Scene {
     if (rng.chance(0.04)) drops.push('fullHeal');
     if (drops.length === 0) drops.push('potion');
     for (const id of drops) this.player.items[id] = (this.player.items[id] ?? 0) + 1;
-    this.showToast(`获得补给：${drops.map(itemName).join('、')}`);
+
+    // 金币按对手等级给：打低级怪攒不了钱，逼着去打高级怪
+    const lv = this.battleWild?.monster.level ?? 5;
+    const coin = 20 + lv * 8 + rng.int(0, 20);
+    this.player.money += coin;
+
+    this.showToast(`获得补给：${drops.map(itemName).join('、')}  +${coin} 金币`);
     this.updateHUD();
   }
 
@@ -848,19 +1016,22 @@ export class WorldScene extends Phaser.Scene {
     this.battle = null;
     this.battleWild = null;
     this.battling = false;
+    // 战斗里摆过的出招/受击/倒地姿态都要收回，否则回到大地图还在抖
+    this.playerRig.setPose('idle');
+    for (const w of this.wilds) w.label.setVisible(true);
     this.updateHUD();
     this.autoSave();
   }
 
   private updateFloatingBars() {
     const p = this.player.party[this.player.activeIndex]!;
-    this.playerBar.setPosition(this.playerSprite.x, this.playerSprite.y - 42);
+    this.playerBar.setPosition(this.playerRig.x, this.playerRig.y - 42);
     this.playerHpFill.width = 106 * p.hp / p.maxHp;
     this.playerHpFill.fillColor = p.hp / p.maxHp < 0.3 ? 0xdd4444 : p.hp / p.maxHp < 0.6 ? 0xddaa33 : 0x44dd44;
     this.playerHpText.setText(`${speciesName(p.speciesId)} Lv${p.level} ${p.hp}/${p.maxHp}`);
     if (this.battleWild && this.battling) {
       const w = this.battleWild.monster;
-      this.wildBar.setPosition(this.battleWild.sprite.x, this.battleWild.sprite.y - 48);
+      this.wildBar.setPosition(this.battleWild.rig.x, this.battleWild.rig.y - 48);
       this.wildHpFill.width = 106 * w.hp / w.maxHp;
       this.wildHpFill.fillColor = w.hp / w.maxHp < 0.3 ? 0xdd4444 : w.hp / w.maxHp < 0.6 ? 0xddaa33 : 0x44dd44;
       this.wildHpText.setText(`${speciesName(w.speciesId)} Lv${w.level} ${w.hp}/${w.maxHp}`);
@@ -873,12 +1044,14 @@ export class WorldScene extends Phaser.Scene {
   }
 
   private get anyPanelOpen(): boolean {
-    return !!(this.bagPanel || this.dexPanel || this.savePanel);
+    return !!(this.bagPanel || this.dexPanel || this.savePanel || this.shopPanel || this.boxPanel);
   }
 
   /** ESC 只关最上层面板，没有面板时返回 false */
   private closeTopPanel(): boolean {
     if (this.savePanel) { this.closeSave(); return true; }
+    if (this.shopPanel) { this.closeShop(); return true; }
+    if (this.boxPanel) { this.closeBox(); return true; }
     if (this.bagPanel) { this.closeBag(); return true; }
     if (this.dexPanel) { this.closeDex(); return true; }
     return false;
@@ -896,5 +1069,6 @@ export class WorldScene extends Phaser.Scene {
     this.hudText.setText(
       `队伍 ${this.player.party.length}/6 · ${speciesName(p.speciesId)} Lv${p.level} HP ${p.hp}/${p.maxHp} EXP ${p.exp}/${expNeed} · 球 ${this.player.items.poke ?? 0}普/${this.player.items.great ?? 0}超/${this.player.items.ultra ?? 0}高`,
     );
+    this.moneyText.setText(`金币 ${this.player.money}`);
   }
 }

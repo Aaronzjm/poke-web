@@ -98,6 +98,11 @@ export interface BattleState {
   phase: 'fighting' | 'caught' | 'playerWin' | 'playerLose' | 'fled';
   catchAttempts: number;
   rngSeed: number;
+  /**
+   * 出招回调：任意一方真正打出招式时触发，用于播特效。
+   * 逻辑层不认识 Phaser，这里只上报「谁、打了什么」，渲染层自己决定怎么演。
+   */
+  onMove?: (side: 'player' | 'wild', moveId: string) => void;
 }
 
 export interface BattleInput {
@@ -122,4 +127,6 @@ export interface PlayerState {
   pokedex: Record<string, PokedexEntry>;
   badges: number;
   wins: number;
+  /** 金币。买道具的唯一货币来源：打赢野怪、卖怪、卖道具 */
+  money: number;
 }

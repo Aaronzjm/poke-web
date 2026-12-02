@@ -133,6 +133,8 @@ export function sanitizePlayer(player: PlayerState): void {
 
   player.badges = clampInt(player.badges, 0, 8, 0);
   player.wins = clampInt(player.wins, 0, 9_999_999, 0);
+  // 老存档没有 money 字段，兜底给 0（不是给启动资金，否则每次读档都能刷钱）
+  player.money = clampInt(player.money, 0, 999_999_999, 0);
 
   const defaults: Record<string, number> = {
     poke: 5, potion: 5, superPotion: 2, antidote: 2, paralyzeHeal: 2,
@@ -149,10 +151,13 @@ export function sanitizePlayer(player: PlayerState): void {
   }
 }
 
+/** 补 uid 用的自增序号：项目禁用 Math.random，这里只要能保证本存档内唯一就够了 */
+let fixUidSeq = 0;
+
 function normalizeMonster(m: Monster): void {
   // 未知物种兜底（删过怪、跨版本存档都可能出现）
   if (!SPECIES[m.speciesId]) m.speciesId = 'pikachu';
-  if (!m.uid || typeof m.uid !== 'string') m.uid = `fix-${Math.random().toString(36).slice(2, 10)}`;
+  if (!m.uid || typeof m.uid !== 'string') m.uid = `fix-${++fixUidSeq}`;
 
   m.level = clampInt(m.level, 1, 100, 5);
   const zero = { hp: 0, atk: 0, def: 0, spAtk: 0, spDef: 0, speed: 0 };

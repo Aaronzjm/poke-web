@@ -20,6 +20,7 @@ const fresh = (): PlayerState => ({
   pokedex: { pikachu: { seen: true, caught: true, count: 1 } },
   badges: 2,
   wins: 17,
+  money: 500,
 });
 
 console.log('\n[1] 存档 → 读档 往返');
@@ -120,6 +121,27 @@ console.log('\n[6] 非法输入一律拒绝而不是抛错');
 console.log('\n[7] 升级经验表仍然可用（回归）');
 {
   ok(expToNext(10) > expToNext(9), '经验需求随等级递增');
+}
+
+console.log('\n[8] 金币存档与兜底');
+{
+  const p = fresh();
+  const back = parseSaveText(JSON.stringify({ version: 1, savedAt: 1, player: p }))!;
+  ok(back.money === 500, '金币原样保留');
+
+  // 老存档没有 money：必须兜 0，不能兜启动资金，否则每次读档都能白拿 500
+  const legacy = fresh() as unknown as Record<string, unknown>;
+  delete legacy.money;
+  const old = parseSaveText(JSON.stringify({ version: 1, savedAt: 1, player: legacy }))!;
+  ok(old.money === 0, '老存档缺 money 兜底为 0（防读档刷钱）');
+
+  const dirty = { ...fresh(), money: -999 } as PlayerState;
+  const fixed = parseSaveText(JSON.stringify({ version: 1, savedAt: 1, player: dirty }))!;
+  ok(fixed.money === 0, '负金币归零');
+
+  const huge = { ...fresh(), money: 1e20 } as PlayerState;
+  const capped = parseSaveText(JSON.stringify({ version: 1, savedAt: 1, player: huge }))!;
+  ok(capped.money === 999_999_999, '金币上限夹紧');
 }
 
 console.log(`\n结果：${pass} 通过 / ${fail} 失败\n`);
