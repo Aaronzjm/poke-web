@@ -4,6 +4,8 @@ import { createMonster, healParty, expToNext } from '../../shared/damage';
 import { RNG } from '../../shared/rng';
 import { createBattle, step, applyInput, TICK_MS } from '../../shared/battle';
 import { saveGame, clearSave } from '../../shared/save';
+import { getZone, LINK_COLOR, type Zone } from '../../shared/zones';
+import { rollZoneWilds, linkAt, partyAvgLevel, anchorForSlot } from '../../shared/zonegen';
 import { SavePanel } from '../ui/SavePanel';
 import { ShopPanel } from '../ui/ShopPanel';
 import { BoxPanel } from '../ui/BoxPanel';
@@ -43,12 +45,8 @@ interface WildEntity {
 
 const MAP_W = 960;
 const MAP_H = 540;
-const GRASS_PATCHES = [
-  { x: 120, y: 80, w: 220, h: 125 },
-  { x: 580, y: 80, w: 250, h: 140 },
-  { x: 150, y: 290, w: 230, h: 125 },
-  { x: 600, y: 280, w: 240, h: 130 },
-];
+
+/** 场上的野生怪数量上限：区域要刷新时按这个上限补齐 */
 
 /** 场上精灵的显示尺寸 */
 const WILD_SIZE = 44;
@@ -152,28 +150,119 @@ export class WorldScene extends Phaser.Scene {
   }
 
   // ============ 地图 ============
+  /** 当前区域。切换地图时整个重画，不做增量更新（区域只有 4 张，重画更省心） */
+  private zone: Zone = getZone(undefined);
+  private mapGfx!: Phaser.GameObjects.Graphics;
+  private linkTexts: Phaser.GameObjects.Text[] = [];
+  private zoneNameText!: Phaser.GameObjects.Text;
+
   private drawMap() {
-    const g = this.add.graphics();
-    g.fillStyle(0x3a5a3a, 1); g.fillRect(0, 0, MAP_W, MAP_H);
-    g.fillStyle(0xb8a878, 1); g.fillRect(0, 250, MAP_W, 48); g.fillRect(458, 0, 44, MAP_H);
-    for (const p of GRASS_PATCHES) {
-      g.fillStyle(0x2d7a2d, 1); g.fillRect(p.x, p.y, p.w, p.h);
-      g.lineStyle(1, 0x4a9a4a, 0.5);
+    this.zone = getZone(this.player.zone);
+    this.mapGfx?.destroy();
+    for (const t of this.linkTexts) t.destroy();
+    this.linkTexts = [];
+
+    const z = this.zone;
+    const g = this.add.graphics().setDepth(0);
+    this.mapGfx = g;
+
+    // 地表 → 装饰 → 小径 → 草丛 → 出口 → 边框
+    g.fillStyle(z.ground, 1); g.fillRect(0, 0, MAP_W, MAP_H);
+
+    for (const d of z.decor) {
+      g.fillStyle(d.color, d.alpha ?? 1); g.fillRect(d.x, d.y, d.w, d.h);
+    }
+
+    // 十字小径：横向贯通，纵向两段（避开底部 HUD 区）
+    g.fillStyle(z.path, 1);
+    g.fillRect(0, 250, MAP_W, 48);
+    g.fillRect(458, 0, 44, MAP_H);
+
+    for (const p of z.grassPatches) {
+      g.fillStyle(z.grass, 1); g.fillRect(p.x, p.y, p.w, p.h);
+      g.lineStyle(1, z.grassEdge, 0.5);
       for (let x = p.x + 6; x < p.x + p.w; x += 14) {
         for (let y = p.y + 6; y < p.y + p.h; y += 14) {
           g.lineBetween(x, y + 6, x + 3, y); g.lineBetween(x + 4, y + 6, x + 7, y + 1);
         }
       }
     }
+
+    // 出口：画成带箭头的踏石，玩家踩上去就切图
+    for (const l of z.links) {
+      g.fillStyle(LINK_COLOR, 0.95); g.fillRect(l.x, l.y, l.w, l.h);
+      g.lineStyle(2, 0xd8e8a0, 0.9); g.strokeRect(l.x, l.y, l.w, l.h);
+
+      // 标签放在矩形外侧：竖着的出口在旁边，横着的在上下，
+      // 放正中会因为文字比矩形宽而一半露在草地上，看起来像渲染错位
+      const cy = l.y + l.h / 2;
+      const vertical = l.h > l.w;
+      const tall = l.h > 70;
+      let textX = l.x + l.w / 2;
+      let textY = cy;
+      let originX = 0.5;
+      if (vertical && l.x < 100) { textX = l.x + l.w + 6; originX = 0; }        // 靠左的竖出口 → 文字在右
+      else if (vertical && l.x + l.w > 860) { textX = l.x - 6; originX = 1; }    // 靠右的竖出口 → 文字在左
+      else if (!vertical && l.y < 100) { textY = l.y + l.h + 8; }               // 上方横出口 → 文字在下
+      else if (!vertical) { textY = l.y - 8; }                                  // 下方横出口 → 文字在上
+
+      const label = this.add.text(textX, textY, l.label, {
+        fontFamily: 'monospace', fontSize: '10px', color: '#eaffb0',
+        backgroundColor: '#00000088', padding: { x: 3, y: 2 },
+      }).setOrigin(originX, tall ? 0.5 : 0.5).setDepth(6);
+      this.linkTexts.push(label);
+    }
+
     g.lineStyle(4, 0x203020, 1); g.strokeRect(2, 2, MAP_W - 4, MAP_H - 4);
+
+    // 地图名放在右上角金币下面：左上角被 HUD 和战斗日志占着，右下角被按钮占着
+    if (!this.zoneNameText) {
+      this.zoneNameText = this.add.text(MAP_W - 12, 68, '', {
+        fontFamily: 'monospace', fontSize: '11px', color: '#aaffaa',
+        backgroundColor: '#00000077', padding: { x: 6, y: 3 },
+      }).setOrigin(1, 0).setDepth(110);
+    }
+    this.zoneNameText.setText(`【${z.name}】Lv ${z.baseLevel}–${z.capLevel}`);
   }
+
+  /**
+   * 切图：重建地图、清空旧野怪、按新区域重新生成。
+   *
+   * 走这条路而不是 `scene.restart()`，因为 restart 会把 player 也重新 init 一遍，
+   * 面板引用、自动存档定时器全要重建，得不偿失。
+   */
+  private travelTo(link: { to: string; spawnX: number; spawnY: number }) {
+    if (this.battling) return;
+    this.player.zone = link.to;
+
+    // 旧野怪是四个平级对象，得逐个销毁（只 destroy rig 会留下可点的透明热区）
+    for (const w of this.wilds) {
+      w.rig.destroy(); w.label.destroy(); w.hitbox.destroy(); w.statusFx.destroy();
+    }
+    this.wilds = [];
+    this.respawnQueue = [];
+
+    this.drawMap();
+    this.playerRig.setPosition(link.spawnX, link.spawnY);
+    this.player.posX = link.spawnX;
+    this.player.posY = link.spawnY;
+    this.playerStatusFx.setStatus(this.player.party[this.player.activeIndex]!.status);
+
+    const rng = new RNG((Date.now() ^ (this.rngSeed + 31)) >>> 0);
+    this.spawnWilds(rollZoneWilds(this.zone, partyAvgLevel(this.player.party), rng));
+
+    this.showToast(`进入 ${this.zone.name}`);
+    this.autoSave();
+  }
+
 
   private createPlayer() {
     const p = this.player.party[this.player.activeIndex]!;
     this.playerRig = new SpriteRig({
       scene: this,
-      x: 480,
-      y: 285,
+      // 读档后回到存档时的坐标，而不是每次都从地图中央开始
+      x: this.player.posX,
+      y: this.player.posY,
       textureKey: `sp-${p.speciesId}`,
       size: PLAYER_SIZE,
       depth: 50,
@@ -197,23 +286,11 @@ export class WorldScene extends Phaser.Scene {
     this.playerStatusFx.setStatus(p.status);
   }
 
-  /** 每个 slot 对应唯一的固定锚点，避免刷新后多只怪落在同一格 */
-  private anchorForSlot(i: number): { x: number; y: number } {
-    const patch = GRASS_PATCHES[i % GRASS_PATCHES.length]!;
-    const rank = Math.floor(i / GRASS_PATCHES.length); // 同一草丛内的第几只
-    const col = rank % 2;
-    const row = Math.floor(rank / 2) % 2;
-    return {
-      x: patch.x + patch.w * (0.22 + col * 0.5),
-      y: patch.y + patch.h * (0.46 + row * 0.32),
-    };
-  }
-
   private spawnWilds(monsters: Monster[], slots?: number[]) {
     const targets = slots ?? monsters.map((_, i) => i);
     monsters.forEach((monster, n) => {
       const i = targets[n]!;
-      const anchor = this.anchorForSlot(i);
+      const anchor = anchorForSlot(this.zone, i);
       const rng = new RNG(this.rngSeed + i * 7919 + this.respawnQueue.length * 131);
       const x = anchor.x + rng.int(-8, 8);
       const y = anchor.y + rng.int(-6, 6);
@@ -676,9 +753,9 @@ export class WorldScene extends Phaser.Scene {
         const slot = this.respawnQueue[i]!.index;
         this.respawnQueue.splice(i, 1);
         const rng = new RNG(this.rngSeed + time);
-        const id = SPECIES_IDS[rng.int(0, SPECIES_IDS.length - 1)] ?? 'pikachu';
-        const avg = Math.max(3, Math.round(this.player.party.reduce((s, m) => s + m.level, 0) / this.player.party.length));
-        this.spawnWilds([createMonster(id, Math.max(2, avg + rng.int(-2, 2)), rng, `wild-r-${time}-${slot}`)], [slot]);
+        // 补怪也要按当前区域抽样，否则切图后刷新出来的是别的地图怪种
+        const fresh = rollZoneWilds(this.zone, partyAvgLevel(this.player.party), rng, 1);
+        this.spawnWilds(fresh, [slot]);
       }
     }
   }
@@ -698,6 +775,16 @@ export class WorldScene extends Phaser.Scene {
     );
     // 只改朝向，不做上下平移——形变交给 SpriteRig
     if (dx !== 0) this.playerRig.setFacing(dx);
+
+    // 坐标随手记进 player，存档才能记住玩家站在哪
+    this.player.posX = this.playerRig.x;
+    this.player.posY = this.playerRig.y;
+
+    // 踩到出口就切图。放在移动之后判定，玩家停在门口时不会反复触发
+    if (!this.battling && !this.anyPanelOpen) {
+      const link = linkAt(this.zone.id, this.playerRig.x, this.playerRig.y);
+      if (link) this.travelTo(link);
+    }
   }
 
   private moveWilds(time: number, delta: number) {

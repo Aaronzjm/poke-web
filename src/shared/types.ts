@@ -129,4 +129,9 @@ export interface PlayerState {
   wins: number;
   /** 金币。买道具的唯一货币来源：打赢野怪、卖怪、卖道具 */
   money: number;
+  /** 当前所在地图 id（见 shared/zones.ts）。老存档没有这个字段，兜底到默认地图 */
+  zone: string;
+  /** 玩家在地图上的坐标。切图与读档都要用，否则读档后人物会落在别的地图坐标上 */
+  posX: number;
+  posY: number;
 }

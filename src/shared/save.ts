@@ -1,6 +1,7 @@
 import type { Monster, PlayerState } from './types';
 import { MOVES, SPECIES, ITEMS } from './data';
 import { recalcStats } from './damage';
+import { ZONES, DEFAULT_ZONE } from './zones';
 
 const SAVE_KEY = 'poke-web-save-v1';
 export const SAVE_VERSION = 1;
@@ -135,6 +136,11 @@ export function sanitizePlayer(player: PlayerState): void {
   player.wins = clampInt(player.wins, 0, 9_999_999, 0);
   // 老存档没有 money 字段，兜底给 0（不是给启动资金，否则每次读档都能刷钱）
   player.money = clampInt(player.money, 0, 999_999_999, 0);
+  // 老存档没有 zone 字段，兜底到默认地图；未知地图 id 也拉回来，否则进图会找不到区域
+  player.zone = ZONES[player.zone] ? player.zone : DEFAULT_ZONE;
+  // 坐标兜底到地图中央。范围夹在可行走区内（HUD 占住 y>438，底部还有 428 的软上限）
+  player.posX = clampInt(player.posX, 24, 936, 480);
+  player.posY = clampInt(player.posY, 24, 428, 285);
 
   const defaults: Record<string, number> = {
     poke: 5, potion: 5, superPotion: 2, antidote: 2, paralyzeHeal: 2,

@@ -4,6 +4,7 @@ import { sanitizePlayer, parseSaveText } from '../src/shared/save';
 import { createMonster, expToNext } from '../src/shared/damage';
 import { RNG } from '../src/shared/rng';
 import type { PlayerState } from '../src/shared/types';
+import { DEFAULT_ZONE } from '../src/shared/zones';
 
 let pass = 0, fail = 0;
 function ok(cond: boolean, name: string, extra = '') {
@@ -21,6 +22,9 @@ const fresh = (): PlayerState => ({
   badges: 2,
   wins: 17,
   money: 500,
+  zone: 'cavern',
+  posX: 300,
+  posY: 200,
 });
 
 console.log('\n[1] 存档 → 读档 往返');
@@ -142,6 +146,32 @@ console.log('\n[8] 金币存档与兜底');
   const huge = { ...fresh(), money: 1e20 } as PlayerState;
   const capped = parseSaveText(JSON.stringify({ version: 1, savedAt: 1, player: huge }))!;
   ok(capped.money === 999_999_999, '金币上限夹紧');
+}
+
+console.log('\n[9] 地图与坐标存档');
+{
+  const p = fresh();
+  const back = parseSaveText(JSON.stringify({ version: 1, savedAt: 1, player: p }))!;
+  ok(back.zone === 'cavern', '所在地图保留');
+  ok(back.posX === 300 && back.posY === 200, '玩家坐标保留');
+
+  // 老存档没有 zone / posX / posY：不能崩，要落到默认地图中央
+  const legacy = fresh() as unknown as Record<string, unknown>;
+  delete legacy.zone; delete legacy.posX; delete legacy.posY;
+  const old = parseSaveText(JSON.stringify({ version: 1, savedAt: 1, player: legacy }))!;
+  ok(old.zone === DEFAULT_ZONE, `老存档缺 zone 兜底到默认地图（实际 ${old.zone}）`);
+  ok(old.posX === 480 && old.posY === 285, '老存档坐标兜底到地图中央');
+
+  // 存档里写了个不存在的地图 id：拉回默认地图，否则进图后找不到区域
+  const bogus = { ...fresh(), zone: '无此地图' } as PlayerState;
+  const fixed = parseSaveText(JSON.stringify({ version: 1, savedAt: 1, player: bogus }))!;
+  ok(fixed.zone === DEFAULT_ZONE, '未知地图 id 拉回默认地图');
+
+  // 坐标越界（比如地图改小了）要夹回可行走区，不能把玩家卡在 HUD 下面
+  const out = { ...fresh(), posX: 99999, posY: -5 } as PlayerState;
+  const clamped = parseSaveText(JSON.stringify({ version: 1, savedAt: 1, player: out }))!;
+  ok(clamped.posX <= 936 && clamped.posX >= 24, `坐标 X 越界未夹紧（${clamped.posX}）`);
+  ok(clamped.posY <= 428 && clamped.posY >= 24, `坐标 Y 越界未夹紧（${clamped.posY}）`);
 }
 
 console.log(`\n结果：${pass} 通过 / ${fail} 失败\n`);

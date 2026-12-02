@@ -64,14 +64,17 @@ npm run dev
 | **队伍 ⇄ 箱子怎么搬** | `src/shared/shop.ts` | `moveToBox()` / `moveToParty()`，「队伍不能空」「不能超 6 只」都在这拦 |
 | 商店面板（买/卖） | `src/client/ui/ShopPanel.ts` | 两个 tab；`buildBuyList()` / `buildSellList()`；钱不够置灰 |
 | 箱子面板 | `src/client/ui/BoxPanel.ts` | 左队伍右箱子；`drawMonsterRow()` 画一行；`refresh()` 全量重画 |
-| 地图绘制、野生怪刷新点 | `src/client/scenes/WorldScene.ts` | `drawMap()` / `GRASS_PATCHES` / `anchorForSlot()` |
+| **地图怎么画、野生怪刷新点** | `src/client/scenes/WorldScene.ts` | `drawMap()` / `spawnWilds()`；草丛锚点算法在 `shared/zonegen.ts` 的 `anchorForSlot()` |
+| **地图数据（坐标、草丛、出口、怪种）** | `src/shared/zones.ts` | `ZONES` 里 4 个 `Zone` 对象。改坐标/加草丛/加出口都只动这里 |
+| **区域抽怪、等级夹紧、出口命中** | `src/shared/zonegen.ts` | `rollZoneWilds()` / `linkAt()` / `partyAvgLevel()` |
+| **切图逻辑** | `WorldScene.travelTo()` | 销毁旧野怪 → `drawMap()` → 落点 → 重新 `spawnWilds()` → 存档 |
 | 野怪待机与游荡行为 | 同上 | `moveWilds()` |
 | 战斗 HUD、血条、名牌 | 同上 | `createHUD()` / `updateFloatingBars()` / `refreshBattle()` |
 | **精灵本体的形变动画** | `src/client/fx/SpriteRig.ts` | 全部。`applyDeform()` 逐顶点写形变，`setPose()` 切六种姿态 |
 | **攻击特效（按属性分流）** | `src/client/fx/AttackFx.ts` | 入口 `play(element, from, to, power)`；11 个私有方法一属性一个 |
 | **异常状态特效（贴身上）** | `src/client/fx/StatusFx.ts` | `setStatus()` 差量切换；每个状态一个 `buildXxx()` |
 | 一次出招怎么演（姿态 + 特效 + 命中） | `WorldScene.playMoveFx()` | 由 `battle.onMove` 回调进来，玩家/野怪同一条路径 |
-| 开局队伍与野生怪等级 | `src/client/scenes/BootScene.ts` | `create()` |
+| 开局队伍与野生怪等级 | `src/client/scenes/BootScene.ts` | `create()`，抽怪走 `rollZoneWilds(getZone(player.zone), ...)` |
 
 判断标准只有一条：**这条规则会不会影响「战斗结果」？** 会 → 放 `shared/`；只是「看起来怎样」→ 放 `client/`。
 
@@ -199,6 +202,18 @@ if (player.activeIndex >= player.party.length) player.activeIndex = player.party
 `isUsable()` 最初写成 `s.pp > 0 || (MOVES[s.moveId]?.pp ?? 0) > 0`，后半段恒为真（合法招式的最大 PP 必然 > 0），结果 PP 全空的怪也被判成「可用」，箱子界面标不出灰。正确写法只看当前值：`m.hp > 0 && m.moves.some((s) => s.pp > 0)`。
 这类「拿上限当兜底」的错误在写资源判定时特别容易犯，因为看起来像在「防御性地多查一个条件」。
 
+**⑯ 出口必须是双向的，出生点不能压在出口上（两条都会把玩家卡死）**
+多地图上线时踩了两个静默死锁：
+
+1. **单行道**：`lakeside → cavern` 有路，但 `cavern` 里没写回 `lakeside` 的口。从湖边进了洞窟就永远出不来（只能靠清档）。是 `tests/zones.test.ts` 第 [2] 组抓出来的，不是肉眼发现的。
+2. **出生点压在出口矩形上**：`linkAt()` 在 `movePlayer()` 末尾每帧判定，落点若正好在 link 矩形内，进图那一帧就立刻再切一次图 → 两张图之间来回弹。`meadow→cavern` 原本落点 `y=40`，正好在 cavern 北口（`y=12,h=34`，到 46）里。
+
+**这两类错误在浏览器里表现为「像卡了一下」，靠手动试很容易漏**。所以直接把规则写成了断言：出口双向、落点不在任何 link 内、落点在可行走区、link 不压 HUD。加地图时先跑 `npm run test:zones`。
+
+**⑰ 地图配色要拉开明度差，别只看色相**
+洞窟第一版 `ground: 0x4a4442` / `grass: 0x5a4a3a`，色相不同但明度几乎一样，截图里「哪块能遇敌」完全看不出来。改成 `0x413b39` / `0x6e5c44` 后才分清。
+同理，**装饰块要避开十字小径**：湖畔的湖原本是 `x:300,w:360` 一整块，被 `x 458–502` 的纵向小径劈成两半，看着像渲染错位。拆成左右两片水塘就正常了。
+
 ---
 
 ## 6. 存档格式：加字段有硬规矩
@@ -225,15 +240,16 @@ if (player.activeIndex >= player.party.length) player.activeIndex = player.party
 
 ## 7. 下次开工的优先级（P0，按顺序）
 
-**P0 三项已全部完成**（存档 2026-11-30，商店与箱子 2026-12-02）。下一步从这里挑：
+**P0 三项已全部完成**（存档 2026-11-30，商店与箱子 2026-12-02，多地图 2026-12-02）。下一步从这里挑：
 
-1. **多张地图与传送** —— 现在只有一张图，打完就无事可做。这是提升可玩性最直接的一步。
-2. **NPC 与剧情** —— 有了金币和商店，就可以做「卖药的商人」「道馆门口拦路的训练家」。
-3. **音效** —— 每次出招都是静音，打击感差一截。
+1. **NPC 与剧情** —— 地图有了骨架，现在缺「为什么去下一张图」。可以先做「卖药的商人」和「挡路的训练家」，把四张图串成一条线。
+2. **音效** —— 每次出招都是静音，打击感差一截。
+3. **道馆 / 徽章** —— `badges` 字段一直是 0，可以做「打赢道馆给徽章 + 解锁高级图」。
 
 > **已完成记录**：
 > - **存档（2026-11-30）**：本地自动存档 + `K` 面板（概况 / 立即存档 / 重新开始）。**导出导入功能用户明确说暂时不做**，别再主动加——真要加时注意 `pickSaveFile()` 的取消判定坑（`change` 与 `focus` 的竞态）。
 > - **金币 + 商店 + 箱子（2026-12-02）**：`shared/shop.ts` 纯规则层 + `ShopPanel` / `BoxPanel` 两个面板。金币来源是打赢掉落、卖道具、卖精灵；`M` 开商店、`X` 开箱子，战斗中禁止打开。
+> - **多地图与传送（2026-12-02）**：`shared/zones.ts`（4 张图的数据）+ `shared/zonegen.ts`（抽怪/等级夹紧/出口判定）+ 踩出口即 `travelTo()`。四张图串环（草原 → 湖畔 → 洞窟 → 海滨 → 草原），等级 3–45，`tests/zones.test.ts` 106 条断言守住连通性与落点合法性。地图与坐标进存档。
 
 之后才是 P1 内容量（怪种、地图、NPC）、P2 系统深度（特性/携带道具/EV/能力等级/冰冻）、P3 联机（Colyseus 直接复用 `shared/`）。
 

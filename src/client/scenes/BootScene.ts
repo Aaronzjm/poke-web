@@ -4,6 +4,8 @@ import { createMonster } from '../../shared/damage';
 import { SPECIES_IDS } from '../../shared/data';
 import { loadGame, clearSave } from '../../shared/save';
 import { START_MONEY } from '../../shared/shop';
+import { DEFAULT_ZONE, getZone } from '../../shared/zones';
+import { rollZoneWilds, partyAvgLevel } from '../../shared/zonegen';
 import type { Monster, PlayerState } from '../../shared/types';
 
 export class BootScene extends Phaser.Scene {
@@ -45,17 +47,13 @@ export class BootScene extends Phaser.Scene {
       badges: 0,
       wins: 0,
       money: START_MONEY,
+      zone: DEFAULT_ZONE,
+      posX: 480,
+      posY: 285,
     };
 
-    // 野生怪等级随队伍平均水平浮动，保证有得打
-    const avgLevel = Math.max(3, Math.round(
-      player.party.reduce((sum, m) => sum + m.level, 0) / player.party.length,
-    ));
-    const wilds: Monster[] = [];
-    for (let i = 0; i < 7; i++) {
-      const id = SPECIES_IDS[rng.int(0, SPECIES_IDS.length - 1)]!;
-      wilds.push(createMonster(id, Math.max(2, avgLevel + rng.int(-2, 2)), rng, `wild-${i}`));
-    }
+    // 野生怪按「当前所在地图」生成：等级基准取队伍平均值，种类按区域权重抽
+    const wilds: Monster[] = rollZoneWilds(getZone(player.zone), partyAvgLevel(player.party), rng);
 
     this.scene.start('World', { player, wilds, rngSeed: rng.seed, loaded: !!saved });
   }
